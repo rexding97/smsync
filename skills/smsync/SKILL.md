@@ -5,17 +5,27 @@ description: Set up and operate smsync, which syncs agent skills and MCP client 
 
 # smsync - skill & MCP sync through MCPHub
 
-smsync keeps a local skills directory and an MCPHub **group** in two-way sync, and writes MCP
-client configs that point Claude Code, Kimi Code and OpenCode at that group.
+smsync projects MCPHub **groups** onto local skill directories and keeps everything in two-way
+sync. It also writes MCP client configs that point Claude Code, Kimi Code and OpenCode at those
+groups.
 
-- **Personal skills**: `~/.agents/skills` <-> group `common` (name configurable).
-- **Project skills**: `<project>/.agents/skills` (committed to git) <-> one group per project,
-  declared in `<project>/smsync.toml`.
-- **MCP servers**: whatever servers the group contains in MCPHub; clients connect to
+- **Store**: `~/.local/share/smsync/store/<skill>/` holds one copy of every skill in the groups
+  this machine uses. Do not edit it directly; edit through a view.
+- **Views**: skill directories that show the skills of some groups.
+  - Personal view: `~/.agents/skills`, `groups = ["common"]` in `~/.config/smsync/config.toml`,
+    entries are symlinks into the store.
+  - Project view: `<project>/.agents/skills`, `groups = [...]` in `<project>/smsync.toml`, real
+    copies committed to git.
+- **Primary group** = the first group of a view. New skills created in the view are published
+  there; deleting a skill in the view removes it from that group. Other groups are shared
+  libraries (a skill coming only from them is restored if deleted; hide it with `exclude`).
+- **Membership lives on the hub**: `smsync skill groups NAME --add G --remove G` or the web UI;
+  every view follows on the next sync.
+- **MCP servers**: whatever servers the groups contain in MCPHub; clients connect to
   `<hub>/mcp/<group>` with a group-scoped key read from `$SMSYNC_MCP_TOKEN`.
 
-Kimi Code and OpenCode read `.agents/skills` directly; smsync adds symlinks in
-`.claude/skills` for Claude Code.
+Kimi Code and OpenCode read `.agents/skills` directly (and follow symlinks); smsync adds
+symlinks in `.claude/skills` for Claude Code.
 
 ## Rules for the agent
 
@@ -71,7 +81,9 @@ Services started by systemd (e.g. a web UI for an agent) do not read `~/.bashrc`
 Run inside the project repository:
 
 ```bash
-smsync project init --group <name>     # writes smsync.toml, creates the group if needed, registers the project
+smsync project init --group <name> [--group <shared>...]
+                                       # writes smsync.toml (groups = [...]); creates the first group
+                                       # if needed (shared groups must exist); registers the project
 smsync key ensure                      # widen this machine's MCP key to the new group
 smsync clients write --project         # .mcp.json, .kimi-code/mcp.json, opencode.json (no secrets inside)
 smsync sync --project --dry-run && smsync sync --project
@@ -80,34 +92,39 @@ git add smsync.toml .agents/skills .claude/skills .mcp.json .kimi-code/mcp.json 
 
 On another machine that clones the repo: `smsync project add` then `smsync key ensure`.
 
-`smsync.toml` options: `group`, `skills_dir` (default `.agents/skills`), `mode`
-(`sync` | `pull` | `push` | `off`), `claude_links`, `instructions` (a file pushed to the group's
-MCP instructions, which clients add to the system prompt), `include` / `exclude` globs, `[clients]`.
+`smsync.toml` options: `groups` (first = primary), `skills_dir` (default `.agents/skills`),
+`mode` (`sync` | `pull` | `off`), `claude_links`, `instructions` (a file pushed to the primary
+group's MCP instructions, which clients add to the system prompt), `include` / `exclude` globs,
+`[clients]`.
 
-To give a project MCP servers, add them to its group in the MCPHub web UI; every machine
-picks them up through the `smsync` entry in the project's client configs.
+To give a project MCP servers, add them to its primary group in the MCPHub web UI; every
+machine picks them up through the `smsync` entry in the project's client configs (shared groups
+get `smsync-<group>` entries).
 
 ## 5. Daily use
 
-- Edit, add or delete skills in the skills directory; the service syncs within ~40 s.
+- Edit, add or delete skills in any view; the service syncs within ~40 s and every other view
+  and machine showing the skill follows.
+- Share a skill with a project: `smsync skill groups <skill> --add <shared-group>` and make sure
+  the project's `groups` include that group.
+- Move a skill out of the personal view: `smsync skill groups <skill> --remove common`.
 - Edits made in the MCPHub web UI come back down automatically.
-- The same skill can be in several groups (e.g. `common` and a project). Deleting it inside a
-  project only removes it from that project's group; it is deleted on the hub only when no
-  group is left.
-- `smsync status`, `smsync doctor`, `smsync group list`, `smsync project list`.
+- `smsync status`, `smsync doctor`, `smsync skill list`, `smsync group list`, `smsync project list`.
 
 ## 6. Troubleshooting
 
 | Symptom | Fix |
 | --- | --- |
 | `SAFETY: N deletions planned` | Something removed many skills at once. If intended: `smsync sync --max-delete N`. If not: restore the files (git or backups) and sync. |
-| `a different hub skill already uses this name` | Skill names are unique per hub user. Rename the local skill, or add the hub skill to this group in the web UI. |
+| `a different hub skill already uses this name` | Skill names are unique per hub user. Rename the local skill, or add the hub skill to one of your groups (`smsync skill groups`). |
+| `comes from group(s) [...] ... restoring it` | You deleted a skill that comes from a shared group. Add it to `exclude` in that view's config, or remove it from the group. |
+| `... is missing but N skills were synced into it` | The view directory disappeared. Restore it; smsync never reads that as "delete everything". |
 | `SKILL.md 'name' ... must equal the directory name` | Fix the frontmatter `name:` or rename the directory. |
 | `binary files exist only on the hub` | The hub API does not serve binary file content; copy the file into the skill dir, then sync. |
 | `group ... does not exist` | `smsync group create <name>` |
 | Client cannot connect / 401 on `/mcp/<group>` | `smsync key ensure`, then a new shell (`echo ${SMSYNC_MCP_TOKEN:+set}`), then restart the client. |
 | `another smsync sync/daemon is running` | The service holds the lock; use `smsync service status` or stop it before manual runs. |
 | Lost local files | `~/.local/share/smsync/backups/<time>-<reason>/` holds every overwritten or deleted copy. |
-| Start over on a machine | stop the service, delete `~/.local/share/smsync/state/`, run `smsync sync` (hub wins, local copies backed up). |
+| Start over on a machine | stop the service, delete `~/.local/share/smsync/state/` and `store/`, run `smsync sync` (hub wins, local copies backed up). |
 
 Logs: `journalctl --user -u smsync` (Linux) or `~/.local/share/smsync/logs/smsync.log` (macOS).

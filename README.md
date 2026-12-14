@@ -7,18 +7,29 @@ the source of truth.
 [中文说明](README.zh-CN.md)
 
 ```
- laptop                         MCPHub                          workstation
- ~/.agents/skills  <──sync──>  group "common"  <──sync──>  ~/.agents/skills
- repo/.agents/skills <─sync─>  group "annoforge" <─sync─>  repo/.agents/skills
-                                  │  + MCP servers
- Claude Code / Kimi Code /  ──>  /mcp/<group>  (group-scoped key from $SMSYNC_MCP_TOKEN)
- OpenCode
+                 MCPHub groups (membership lives on the hub)
+          common        ml          proj-a          proj-b
+            │            │            │               │
+            └────────────┴─────┬──────┴───────────────┘
+                     local store (one copy of every skill)
+                  ~/.local/share/smsync/store/<skill>/
+            ┌──────────────────┼───────────────────────────┐
+   ~/.agents/skills     proj-a/.agents/skills       proj-b/.agents/skills
+   view: [common]       view: [proj-a, ml]          view: [proj-b, ml]
+   symlinks             real copies (in git)        real copies (in git)
+
+ Claude Code / Kimi Code / OpenCode ──> /mcp/<group>  (group-scoped key from $SMSYNC_MCP_TOKEN)
 ```
 
-- **Two-way skill sync** between a local directory and an MCPHub group, with a real three-way
-  merge (local / hub / last-synced base), conflict backups and a mass-deletion guard.
-- **Per-project skills and MCP servers**: one `smsync.toml` in the repo maps the project to its
-  own MCPHub group. Project skills live in `.agents/skills` and are committed with the code.
+- **Hub groups become local views.** A local *store* holds one copy of every skill in the groups
+  you use; each skills directory is a *view* that shows the skills of some groups. Your personal
+  `~/.agents/skills` might show `common`, a project might show its own group plus a shared `ml`
+  group. Group membership is managed on the hub (web UI or `smsync skill groups`) and views follow.
+- **Edit anywhere.** An edit made in any view reaches the store, the hub and every other view and
+  machine that shows the skill, with a real three-way merge (local / hub / last-synced base),
+  conflict backups and a mass-deletion guard.
+- **Per-project skills and MCP servers**: one `smsync.toml` in the repo lists the project's
+  groups. Project skills are real files in `.agents/skills`, committed with the code.
 - **Client configs without secrets**: writes MCP entries for Claude Code (`.mcp.json`),
   Kimi Code (`.kimi-code/mcp.json`) and OpenCode (`opencode.json`) that read a group-scoped key
   from an environment variable, so the files are safe to commit.
@@ -71,7 +82,8 @@ smsync clients write --user                    # optional: user-level entries fo
 
 ```bash
 cd my-project
-smsync project init --group my-project         # smsync.toml + group + registration
+smsync project init --group my-project --group ml   # smsync.toml (groups = ["my-project", "ml"])
+                                                     # creates my-project, registers the project
 smsync key ensure                              # extend this machine's key to the new group
 smsync clients write --project                 # .mcp.json, .kimi-code/mcp.json, opencode.json
 smsync sync --project
@@ -80,29 +92,53 @@ git add smsync.toml .agents .claude .mcp.json .kimi-code/mcp.json opencode.json
 
 Teammates / other machines: clone, then `smsync project add && smsync key ensure`.
 
-## How sync works
+## How it works
 
-For each skill smsync compares the local files (L), the hub skill as a member of the target
-group (H), and the base recorded after the last sync (B):
+### Store and views
+
+Every cycle runs three phases:
+
+1. **Views -> store.** Edits made in a view reach the store (link views edit the store directly;
+   copy views are compared with their own base). A new skill directory in a view becomes a store
+   skill and is published to the view's **primary group** (its first group). A skill deleted in a
+   view is removed from the primary group if it came from there; a skill that comes only from a
+   shared group is restored (add it to `exclude` to hide it in that view).
+2. **Store <-> hub**, three-way per skill: store files (S), the hub skill if it is in one of your
+   groups (H), and the base after the last sync (B).
+3. **Store -> views.** Each view shows exactly the store skills that are in its groups:
+   symlinks for `link` views (default for the personal view), real files for `copy` views
+   (always for projects, so they can be committed).
 
 | Situation | Action |
 | --- | --- |
-| L = H | nothing |
+| S = H | nothing |
 | only the hub changed | download |
-| only local changed | upload (after the content is stable for one cycle) |
+| only the store changed | upload (after the content is stable for one cycle) |
 | both changed | keep local, upload, back up the hub copy |
 | first contact, both exist and differ | hub wins, back up the local copy |
-| new local skill | upload and publish to the group |
-| new skill in the group | download |
-| deleted locally | remove from the group; delete on the hub only when no group is left |
-| removed from the group / deleted on the hub | delete locally (backed up) |
+| new skill in a view | upload and publish to the view's primary group |
+| new skill in one of your groups | download, show it in every view of that group |
+| deleted in a view | remove from the view's primary group; delete on the hub only when no group is left |
+| removed from your groups / deleted on the hub | drop from the store and the views (backed up) |
 
-- A skill can belong to several groups (e.g. `common` and a project); edits made through any of
-  them reach all of them.
+- One skill can be in several groups; there is still exactly one local copy in the store, and
+  every view that shows it sees the same content.
 - `max_delete` (default 2) stops a cycle from deleting many skills at once, e.g. after an
-  accidental `rm -rf`. `smsync sync --max-delete N` overrides it for one run.
+  accidental `rm -rf`; destructive steps must also be seen in two consecutive daemon cycles.
+  `smsync sync --max-delete N` overrides the limit for one run.
 - Every overwritten or deleted copy goes to `~/.local/share/smsync/backups/`.
-- Modes per target: `sync`, `pull` (hub -> local only), `push` (local -> hub only), `off`.
+- View modes: `sync` (both ways) and `pull` (hub -> view only; edits in the view are not
+  published and are overwritten, with a backup, when the hub changes), or `off`.
+
+### Changing groups
+
+Membership is owned by MCPHub. Change it in the web UI, or:
+
+```bash
+smsync skill list                                  # skills, their groups, the views showing them
+smsync skill groups data-pipeline --add ml         # now in every view that shows `ml`
+smsync skill groups data-pipeline --remove common  # gone from views that only show `common`
+```
 
 ## Configuration
 
@@ -113,14 +149,17 @@ hub_url = "https://mcphub.example.com"
 interval = 20
 max_delete = 2
 
-[global]
+# store = "~/.local/share/smsync/store"
+
+[global]                            # the personal view
 dir = "~/.agents/skills"
-group = "common"
-mode = "sync"
+groups = ["common"]                 # new skills go to the first group
+mode = "sync"                       # sync | pull | off
+materialize = "link"                # link (symlinks into the store) | copy
 claude_links = "~/.claude/skills"   # "" disables the symlinks
 include = ["*"]
 exclude = []
-# instructions = "~/notes/agent-instructions.md"   # pushed to the group's MCP instructions
+# instructions = "~/notes/agent-instructions.md"   # pushed to the first group's MCP instructions
 
 [mcp]
 env_var = "SMSYNC_MCP_TOKEN"
@@ -130,8 +169,8 @@ server_name = "smsync"
 `<project>/smsync.toml` (commit it):
 
 ```toml
-group = "my-project"
-skills_dir = ".agents/skills"
+groups = ["my-project", "ml"]  # the first owns new skills, MCP servers and instructions
+skills_dir = ".agents/skills"  # real copies
 mode = "sync"
 claude_links = true            # relative symlinks in .claude/skills
 # instructions = "docs/agent-instructions.md"
@@ -150,12 +189,13 @@ Credentials live in `~/.config/smsync/credentials.json` (mode 600). Environment 
 | Command | Purpose |
 | --- | --- |
 | `init`, `login`, `logout` | connect / disconnect this machine |
-| `sync [--dry-run] [--project] [--global-only] [--max-delete N]` | one sync cycle |
+| `sync [--dry-run] [--project] [--global-only] [--max-delete N] [--force-upload NAME]` | one sync cycle |
 | `daemon`, `service install/uninstall/status` | background sync |
 | `project init/add/remove/list` | per-project sync |
 | `group list/create` | MCPHub groups |
 | `key ensure`, `env` | group-scoped MCP key for AI clients |
 | `clients write [--project] [--user] [--clients ...]` | write MCP client configs |
+| `skill list`, `skill groups NAME --add G --remove G` | inspect / change group membership |
 | `skill install` | install the bundled smsync skill |
 | `status`, `doctor` | inspect and diagnose |
 
@@ -168,8 +208,9 @@ Credentials live in `~/.config/smsync/credentials.json` (mode 600). Environment 
 - Skill names are unique per hub user, and a skill's directory name must equal the `name` in
   its `SKILL.md`.
 - Conflicts are resolved per skill (local wins, hub copy backed up); there is no line-level merge.
-- Publication settings (visibility, extra groups) are set by smsync only when it first publishes
-  a skill; later changes in the web UI are preserved.
+- Skills are keyed by name in the store: two different hub skills with the same name in your
+  groups are skipped with a warning.
+- MCP client entries: one per group (`smsync` for the first group, `smsync-<group>` for the others).
 
 ## Development
 

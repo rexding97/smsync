@@ -93,6 +93,9 @@ class FakeHub:
             raise BinaryFile(path)
         return b
 
+    def list_groups(self):
+        return [dict(g) for g in self.groups.values()]
+
     def update_group(self, gid, **fields):
         self.calls.append(f"group {self.groups[gid]['name']}")
         self.groups[gid].update(fields)

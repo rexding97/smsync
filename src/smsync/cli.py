@@ -15,7 +15,7 @@ from pathlib import Path
 from . import __version__, clients, service
 from .config import (
     PROJECT_FILE,
-    Target,
+    View,
     find_project_root,
     load_credentials_file,
     load_project,
@@ -28,9 +28,9 @@ from .config import (
     write_project_file,
     write_user_config,
 )
-from .engine import Engine
 from .hub import Credentials, Hub, HubError
-from .util import SmsyncError, atomic_write, config_dir, data_dir, log, set_verbose, warn
+from .sync import Syncer
+from .util import SmsyncError, atomic_write, config_dir, data_dir, log, read_json, set_verbose, warn
 
 HOST = socket.gethostname().split(".")[0]
 
@@ -40,24 +40,28 @@ def _hub(cfg, creds: Credentials | None = None) -> Hub:
     return Hub(cfg.hub_url, creds or resolve_credentials(), insecure=cfg.insecure_tls)
 
 
-def _targets(cfg, only_project: Path | None = None, global_only: bool = False) -> list[Target]:
-    out: list[Target] = []
-    if only_project is None:
-        g = cfg.global_target()
-        if g:
-            out.append(g)
-    if global_only:
-        return out
-    roots = [only_project] if only_project else registered_projects()
-    for root in roots:
+def _views(cfg) -> list[View]:
+    """Every configured view: the personal one plus all registered projects."""
+    out: list[View] = []
+    g = cfg.global_view()
+    if g:
+        out.append(g)
+    for root in registered_projects():
         try:
-            t = load_project(root).target(cfg.max_delete)
+            v = load_project(root).view()
         except SmsyncError as e:
             warn(f"skipping project {root}: {e}")
             continue
-        if t:
-            out.append(t)
+        if v:
+            out.append(v)
     return out
+
+
+def _syncer(cfg, hub: Hub, **kw) -> Syncer:
+    views = _views(cfg)
+    if not views:
+        raise SmsyncError("nothing to sync (no [global] groups and no registered projects)")
+    return Syncer(hub, views, cfg.store_dir, cfg.exclude_files, max_delete=cfg.max_delete, **kw)
 
 
 def _groups_by_name(hub: Hub) -> dict[str, dict]:
@@ -146,32 +150,26 @@ def cmd_sync(a) -> int:
     cfg = load_user_config()
     if a.max_delete is not None:
         cfg.max_delete = a.max_delete
-        cfg.global_["max_delete"] = a.max_delete
-    proj = _resolve_project(a.project) if a.project else None
-    targets = _targets(cfg, proj, a.global_only)
-    if a.max_delete is not None:
-        for t in targets:
-            t.max_delete = a.max_delete
-    if not targets:
-        raise SmsyncError("nothing to sync (no [global] group and no registered projects)")
+    only = None
+    if a.project:
+        root = _resolve_project(a.project)
+        v = load_project(root).view()
+        only = {v.key} if v else set()
+        if root not in registered_projects():
+            raise SmsyncError(f"{root} is not registered (smsync project add {root})")
+    elif a.global_only:
+        only = {"global"}
     lock = None if a.dry_run else _lock()
-    hub = _hub(cfg)
-    skills, groups = hub.list_skills(), _groups_by_name(hub)
-    total = 0
-    for t in targets:
-        force = set(a.force_upload or [])
-        acts = Engine(hub, t, dry_run=a.dry_run, debounce=False, force_upload=force).cycle(skills, groups)
-        total += len(acts)
-        if acts:
-            skills = hub.list_skills()  # later targets must see this target's changes
-    log(("planned" if a.dry_run else "done") + f": {total} change(s) across {len(targets)} target(s)")
+    s = _syncer(cfg, _hub(cfg), dry_run=a.dry_run, debounce=False, force_upload=set(a.force_upload or []), only=only)
+    acts = s.cycle()
+    log(("planned" if a.dry_run else "done") + f": {len(acts)} change(s), {len(s.views)} view(s)")
     del lock
     return 0
 
 
 def cmd_daemon(a) -> int:
     lock = _lock()
-    engines: dict[str, Engine] = {}
+    syncer: Syncer | None = None
     stamp = None
     cfg = load_user_config()
     log(f"smsync {__version__} daemon started (hub {cfg.hub_url}, every {cfg.interval}s)")
@@ -180,22 +178,14 @@ def cmd_daemon(a) -> int:
             files = [user_config_path()] + [p / PROJECT_FILE for p in registered_projects()]
             files.append(data_dir() / "projects.json")
             new_stamp = tuple((str(f), f.stat().st_mtime if f.exists() else 0) for f in files)
-            if new_stamp != stamp:
+            if new_stamp != stamp or syncer is None:
                 cfg = load_user_config()
-                hub = _hub(cfg)
-                fresh = {}
-                for t in _targets(cfg):
-                    old = engines.get(t.state_key)
-                    e = Engine(hub, t)
-                    if old:
-                        e.pending, e.warned = old.pending, old.warned
-                    fresh[t.state_key] = e
-                engines, stamp = fresh, new_stamp
-                log("targets:", ", ".join(f"{e.t.label} <-> {e.t.group} ({e.t.mode})" for e in engines.values()))
-            skills, groups = hub.list_skills(), _groups_by_name(hub)
-            for e in engines.values():
-                if e.cycle(skills, groups):
-                    skills = hub.list_skills()
+                fresh = _syncer(cfg, _hub(cfg))
+                if syncer:
+                    fresh.adopt_runtime(syncer)
+                syncer, stamp = fresh, new_stamp
+                log("views:", "; ".join(f"{vs.v.dir} <- {','.join(vs.v.groups)} ({vs.v.mode})" for vs in syncer.views))
+            syncer.cycle()
         except SmsyncError as e:
             warn(f"cycle failed: {e}")
         except Exception as e:  # never let the daemon die on an unexpected error
@@ -210,10 +200,15 @@ def cmd_status(a) -> int:
     print(f"hub:      {cfg.hub_url}")
     print(f"auth:     {'api key' if creds.api_key else 'password' if creds.password else 'NOT LOGGED IN'}")
     print(f"service:  {service.status()}")
-    for t in _targets(cfg):
-        e = Engine(Hub(cfg.hub_url, creds), t, dry_run=True)
-        n = len(e.state.get("skills", {}))
-        print(f"target:   {t.label}\n          dir={t.dir} group={t.group} mode={t.mode} synced_skills={n}")
+    st = read_json(data_dir() / "state" / "store.json", {}) or {}
+    print(f"store:    {cfg.store_dir} ({len(st.get('skills', {}))} skills synced)")
+    for v in _views(cfg):
+        vst = read_json(data_dir() / "state" / f"view-{v.key}.json", {}) or {}
+        print(f"view:     {v.label}")
+        print(
+            f"          dir={v.dir} groups={','.join(v.groups)} mode={v.mode} {v.materialize} "
+            f"skills={len(vst.get('skills', {}))}"
+        )
     return 0
 
 
@@ -231,18 +226,21 @@ def _ensure_group(hub: Hub, name: str, create: bool, delivery: str = "both") -> 
 
 def cmd_project_init(a) -> int:
     root = Path(a.path or ".").resolve()
-    group = a.group or root.name
+    groups = a.group or [root.name]
     pf = root / PROJECT_FILE
     if pf.exists() and not a.force:
         log(f"{pf} exists; registering it")
-        group = load_project(root).group
+        groups = load_project(root).groups
     else:
-        write_project_file(root, group)
+        write_project_file(root, groups)
         log(f"wrote {pf}")
     cfg = load_user_config()
-    _ensure_group(_hub(cfg), group, create=not a.no_create_group)
+    hub = _hub(cfg)
+    _ensure_group(hub, groups[0], create=not a.no_create_group)
+    for g in groups[1:]:
+        _ensure_group(hub, g, create=False)
     save_projects(registered_projects() + [root])
-    log(f"registered {root} (group {group!r}). Next: smsync key ensure && smsync clients write --project {root}")
+    log(f"registered {root} (groups {groups}). Next: smsync key ensure && smsync clients write --project {root}")
     return 0
 
 
@@ -266,7 +264,7 @@ def cmd_project_list(a) -> int:
     for p in registered_projects():
         try:
             pc = load_project(p)
-            print(f"{p}\tgroup={pc.group}\tmode={pc.mode}")
+            print(f"{p}\tgroups={','.join(pc.groups)}\tmode={pc.mode}")
         except SmsyncError as e:
             print(f"{p}\tERROR: {e}")
     return 0
@@ -290,7 +288,7 @@ def cmd_group_create(a) -> int:
 
 # ------------------------------------------------------------------ keys & env
 def _all_group_names(cfg) -> list[str]:
-    return sorted({t.group for t in _targets(cfg)})
+    return sorted({g for v in _views(cfg) for g in v.groups})
 
 
 def env_file() -> Path:
@@ -344,12 +342,12 @@ def cmd_clients_write(a) -> int:
     if not load_credentials_file().get("mcp_token"):
         warn(f"no MCP key yet; configs will reference ${cfg.mcp_env_var}, create it with `smsync key ensure`")
     if a.user:
-        g = cfg.global_.get("group")
-        if not g:
-            raise SmsyncError("[global] group is not configured")
+        gv = cfg.global_view()
+        if not gv:
+            raise SmsyncError("[global] groups are not configured")
         chosen = a.clients.split(",") if a.clients else list(clients.CLIENTS)
         for client, where, st in clients.write_user(
-            chosen, cfg.hub_url, g, cfg.mcp_env_var, cfg.mcp_server_name, a.dry_run
+            chosen, cfg.hub_url, gv.groups, cfg.mcp_env_var, cfg.mcp_server_name, a.dry_run
         ):
             log(f"{client:9} {st:10} {where}")
     else:
@@ -359,7 +357,7 @@ def cmd_clients_write(a) -> int:
         if a.clients:
             enabled = {c: c in a.clients.split(",") for c in clients.CLIENTS}
         for client, path, st in clients.write_project(
-            root, enabled, cfg.hub_url, pc.group, cfg.mcp_env_var, cfg.mcp_server_name, a.dry_run
+            root, enabled, cfg.hub_url, pc.groups, cfg.mcp_env_var, cfg.mcp_server_name, a.dry_run
         ):
             log(f"{client:9} {st:10} {path}")
     log(f"clients read the key from ${cfg.mcp_env_var}; make sure it is exported (smsync env)")
@@ -380,11 +378,46 @@ def cmd_skill_install(a) -> int:
     d = (
         Path(a.dir).expanduser()
         if a.dir
-        else (cfg.global_target().dir if cfg and cfg.global_target() else Path("~/.agents/skills").expanduser())
+        else (cfg.global_view().dir if cfg and cfg.global_view() else Path("~/.agents/skills").expanduser())
     )
     p = d / "smsync" / "SKILL.md"
     atomic_write(p, bundled_skill().encode(), 0o644)
     log(f"installed the smsync skill to {p}")
+    return 0
+
+
+def cmd_skill_list(a) -> int:
+    cfg = load_user_config()
+    hub = _hub(cfg)
+    names = {g["id"]: g["name"] for g in hub.list_groups()}
+    views = _views(cfg)
+    for s in sorted(hub.list_skills(), key=lambda s: s["name"]):
+        gs = [names.get(g, g) for g in s.get("groupIds") or []]
+        shown = [v.label for v in views if set(gs) & set(v.groups)]
+        if a.all or shown:
+            print(f"{s['name']}\tgroups={','.join(gs) or '-'}\tviews={','.join(shown) or '-'}")
+    return 0
+
+
+def cmd_skill_groups(a) -> int:
+    """Change a skill's group membership on the hub (the hub owns membership)."""
+    cfg = load_user_config()
+    hub = _hub(cfg)
+    groups = _groups_by_name(hub)
+    for g in (a.add or []) + (a.remove or []):
+        if g not in groups:
+            raise SmsyncError(f"group {g!r} does not exist")
+    sk = next((s for s in hub.list_skills() if s["name"] == a.name), None)
+    if sk is None:
+        raise SmsyncError(f"no skill named {a.name!r} on the hub")
+    ids = list(sk.get("groupIds") or [])
+    ids += [groups[g]["id"] for g in a.add or [] if groups[g]["id"] not in ids]
+    ids = [i for i in ids if i not in {groups[g]["id"] for g in a.remove or []}]
+    if not ids and not sk.get("global") and not a.yes:
+        raise SmsyncError("that would leave the skill in no group (pass --yes if intended)")
+    hub.set_publication(sk, groupIds=ids, enabled=True if ids else sk.get("enabled", False))
+    by_id = {g["id"]: n for n, g in groups.items()}
+    log(f"{a.name}: groups = {[by_id.get(i, i) for i in ids]} (views follow on the next sync)")
     return 0
 
 
@@ -431,16 +464,17 @@ def cmd_doctor(a) -> int:
         return ", ".join(sorted(groups))
 
     check("groups", _groups)
-    for t in _targets(cfg):
+    for v in _views(cfg):
 
-        def _t(t=t):
-            if t.group not in groups:
-                raise SmsyncError(f"group {t.group!r} missing on hub")
-            if not t.dir.is_dir():
-                raise SmsyncError(f"{t.dir} does not exist (it will be created on first download)")
-            return f"{t.dir} <-> {t.group} ({t.mode})"
+        def _v(v=v):
+            missing = [g for g in v.groups if g not in groups]
+            if missing:
+                raise SmsyncError(f"groups missing on hub: {missing}")
+            if not v.dir.is_dir():
+                raise SmsyncError(f"{v.dir} does not exist (it will be created on first sync)")
+            return f"{v.dir} <- {','.join(v.groups)} ({v.mode}, {v.materialize})"
 
-        check(f"target {t.label}", _t)
+        check(f"view {v.label}", _v)
 
     def _key():
         if not load_credentials_file().get("mcp_token"):
@@ -510,7 +544,11 @@ def build_parser() -> argparse.ArgumentParser:
     pj = sub.add_parser("project", help="manage per-project sync").add_subparsers(dest="sub", required=True)
     p = pj.add_parser("init", help=f"create {PROJECT_FILE}, create the group, register the project")
     p.add_argument("path", nargs="?")
-    p.add_argument("--group", help="group name (default: directory name)")
+    p.add_argument(
+        "--group",
+        action="append",
+        help="group (repeatable; the first owns new skills; default: directory name; extra groups must exist)",
+    )
     p.add_argument("--no-create-group", action="store_true")
     p.add_argument("--force", action="store_true")
     p.set_defaults(fn=cmd_project_init)
@@ -541,15 +579,26 @@ def build_parser() -> argparse.ArgumentParser:
     cp = sub.add_parser("clients", help="AI client MCP configs").add_subparsers(dest="sub", required=True)
     p = cp.add_parser("write", help="write/merge the hub entry into Claude Code, Kimi Code and OpenCode configs")
     p.add_argument("--project", nargs="?", const=".", help="project root (default: current dir)")
-    p.add_argument("--user", action="store_true", help="write user-level configs for the [global] group")
+    p.add_argument("--user", action="store_true", help="write user-level configs for the [global] groups")
     p.add_argument("--clients", help="comma list: claude,kimi,opencode")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=cmd_clients_write)
 
-    sp = sub.add_parser("skill", help="the bundled smsync skill").add_subparsers(dest="sub", required=True)
+    sp = sub.add_parser("skill", help="skills: install the smsync skill, list, change groups").add_subparsers(
+        dest="sub", required=True
+    )
     p = sp.add_parser("install", help="copy the smsync skill into your skills dir")
     p.add_argument("--dir", help="skills dir (default: [global] dir or ~/.agents/skills)")
     p.set_defaults(fn=cmd_skill_install)
+    p = sp.add_parser("list", help="hub skills with their groups and the local views showing them")
+    p.add_argument("--all", action="store_true", help="also skills no local view shows")
+    p.set_defaults(fn=cmd_skill_list)
+    p = sp.add_parser("groups", help="add/remove a skill to/from hub groups")
+    p.add_argument("name")
+    p.add_argument("--add", action="append", metavar="GROUP")
+    p.add_argument("--remove", action="append", metavar="GROUP")
+    p.add_argument("--yes", action="store_true", help="allow leaving the skill in no group")
+    p.set_defaults(fn=cmd_skill_groups)
 
     p = sub.add_parser("service", help="manage the background service (systemd / launchd)")
     p.add_argument("action", choices=["install", "uninstall", "status"])

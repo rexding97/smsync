@@ -9,23 +9,46 @@
    native directories and config files.
 5. Zero runtime dependencies; easy for an AI agent to install and operate.
 
-## Model
+## Model: store + views
 
-A **target** is one local skills directory paired with one MCPHub **group**:
+MCPHub owns two things: skill contents and **group membership** (`groupIds`). Local machines
+have no notion of groups, so smsync projects them:
 
-- the personal target (`[global]` in `config.toml`), usually `~/.agents/skills` <-> `common`
-- one target per registered project (`smsync.toml`), `<repo>/.agents/skills` <-> `<group>`
+- The **store** (`~/.local/share/smsync/store/<name>/`) holds one copy of every hub skill that
+  is in at least one *subscribed* group (the union of the groups of all views). It is synced with
+  the hub by a three-way merge (`store.py`).
+- A **view** is a local skills directory that shows the store skills of some groups (`views.py`):
+  the personal view (`[global]` in `config.toml`, usually `~/.agents/skills`) and one view per
+  registered project (`smsync.toml`). Views are `link` (symlinks into the store; the default for
+  the personal view) or `copy` (real files; always for projects, which commit them to git).
+- The **primary group** of a view (its first group) owns everything the view creates: new skills
+  are published there, deletions in the view remove the skill from it, and the view's
+  `instructions` and MCP servers belong to it. Other groups are shared libraries.
 
-A hub skill belongs to a target when the target's group id is in the skill's `groupIds`.
-Skills are global objects on the hub (unique by name per owner), so the same skill can be in
-several targets at once; the engine never deletes a skill that another group still uses.
+Why not "one directory = one group": a project usually needs its own skills *and* some shared
+ones, and a directory cannot tell which group a local skill belongs to. With a store the answer
+always comes from the hub, and there is exactly one local copy of each skill, so an edit made in
+any view is seen by every other view at once.
+
+A cycle (`sync.py`):
+
+1. views ingest local changes into the store and emit *intents* (publish / unpublish) for
+   membership changes;
+2. the store syncs with the hub and applies the intents (deletions are capped by `max_delete`
+   and must be seen in two consecutive daemon cycles);
+3. views are materialized from the store (links/copies created, updated, removed).
+
+Clients verified (2026-12): Claude Code reads `~/.claude/skills` (smsync links each view's skills
+there; project views use relative links in `.claude/skills`); OpenCode and Kimi Code read
+`~/.agents/skills` and `<project>/.agents/skills` and follow symlinked skill directories.
 
 ## Three-way merge
 
-State per target (`~/.local/share/smsync/state/<target>.json`) stores, per skill, the hub id and
-the file-digest map at the last successful sync (the *base*). MCPHub reports a sha256 digest for
-every file, which equals the sha256 of the raw bytes, so local and hub content are compared
-without downloading anything. See the table in the README and the docstring of `engine.py`.
+The store state (`~/.local/share/smsync/state/store.json`) records, per skill, the hub id, the
+groups it was in and the file-digest map at the last successful sync (the *base*). MCPHub reports
+a sha256 digest for every file, which equals the sha256 of the raw bytes, so local and hub
+content are compared without downloading anything. Copy views keep their own base
+(`state/view-<key>.json`) to tell edits made in the view from updates coming from the store.
 
 Uploads are debounced: a changed skill is uploaded only after its digest is unchanged across two
 daemon cycles, so half-written edits are not published.
@@ -48,7 +71,7 @@ daemon cycles, so half-written edits are not published.
 
 - **Sync key** (`smsync-sync@<host>`, access `all`): used by smsync itself. Created by
   `smsync login`; the password is used once and not stored.
-- **MCP key** (`smsync-mcp@<host>`, access `groups`): scoped to exactly the groups configured on
+- **MCP key** (`smsync-mcp@<host>`, access `groups`): scoped to exactly the groups of all views on
   this machine; `smsync key ensure` keeps the scope up to date. Clients read it from
   `$SMSYNC_MCP_TOKEN`; generated config files contain only the variable name.
 

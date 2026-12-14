@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -13,7 +14,8 @@ from .hub import Credentials
 from .util import SmsyncError, check_private, config_dir, data_dir, expand, read_json, write_json
 
 PROJECT_FILE = "smsync.toml"
-MODES = ("sync", "pull", "push", "off")
+MODES = ("sync", "pull", "off")
+MATERIALIZE = ("link", "copy")
 DEFAULT_EXCLUDE_FILES = [".git", "__pycache__", "*.pyc", ".DS_Store", "*.swp", "*~", ".smsync-*"]
 
 USER_CONFIG_TEMPLATE = """\
@@ -21,12 +23,14 @@ USER_CONFIG_TEMPLATE = """\
 hub_url = "{hub_url}"
 # insecure_tls = false     # skip TLS verification (self-signed hubs only)
 interval = 20              # seconds between daemon cycles
-max_delete = 2             # max deletions per target per cycle (safety net)
+max_delete = 2             # max deletions per cycle (safety net)
+# store = "~/.local/share/smsync/store"   # the local skill store (one copy of every skill)
 
-[global]
-dir = "~/.agents/skills"            # personal skills (Kimi Code / OpenCode read this directly)
-group = "{group}"                   # MCPHub group holding your personal skills
-mode = "sync"                       # sync | pull | push | off
+[global]                            # your personal view of the store
+dir = "~/.agents/skills"            # Kimi Code / OpenCode read this directly
+groups = ["{group}"]                # MCPHub groups shown here; new skills go to the first one
+mode = "sync"                       # sync | pull | off
+materialize = "link"                # link: symlinks into the store | copy: real files
 claude_links = "~/.claude/skills"   # symlink each skill here for Claude Code; "" to disable
 include = ["*"]
 exclude = []
@@ -38,11 +42,12 @@ server_name = "smsync"              # entry name written into client MCP configs
 
 PROJECT_TEMPLATE = """\
 # smsync project file - commit this to git. Docs: https://github.com/rexding97/smsync
-group = "{group}"            # MCPHub group for this project (skills + MCP servers)
-skills_dir = ".agents/skills"  # committed project skills; Kimi Code & OpenCode read it directly
-mode = "sync"                # sync | pull | push | off
+groups = ["{group}"]         # MCPHub groups for this project; the first one owns new skills,
+                             # MCP servers and instructions; add shared groups after it
+skills_dir = ".agents/skills"  # real copies, committed; Kimi Code & OpenCode read it directly
+mode = "sync"                # sync | pull | off
 claude_links = true          # relative symlinks in .claude/skills for Claude Code
-# instructions = "docs/agent-instructions.md"   # pushed to the group's MCP instructions
+# instructions = "docs/agent-instructions.md"   # pushed to the first group's MCP instructions
 # include = ["*"]
 # exclude = []
 
@@ -54,24 +59,27 @@ opencode = true              # opencode.json
 
 
 @dataclass
-class Target:
-    """One local skills directory <-> one MCPHub group."""
+class View:
+    """One local skills directory that shows the store's skills of some MCPHub groups."""
 
     label: str  # "global" or the project path
     dir: Path
-    group: str
+    groups: list[str]  # first = primary: new skills are published there
     mode: str = "sync"
+    materialize: str = "link"
     claude_links: Path | None = None
     claude_links_relative: bool = False
     include: list[str] = field(default_factory=lambda: ["*"])
     exclude: list[str] = field(default_factory=list)
-    exclude_files: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE_FILES))
-    max_delete: int = 2
     instructions_file: Path | None = None
     project_root: Path | None = None
 
     @property
-    def state_key(self) -> str:
+    def primary(self) -> str:
+        return self.groups[0]
+
+    @property
+    def key(self) -> str:
         if self.project_root is None:
             return "global"
         h = hashlib.sha256(str(self.project_root).encode()).hexdigest()[:12]
@@ -83,6 +91,18 @@ def _mode(v: Any, where: str) -> str:
     if v not in MODES:
         raise SmsyncError(f"{where}: mode must be one of {MODES}, got {v!r}")
     return v
+
+
+def _groups(d: dict, where: str) -> list[str]:
+    g = d.get("groups")
+    if g is None:
+        g = [d["group"]] if d.get("group") else []
+    if isinstance(g, str):
+        g = [g]
+    out = [str(x) for x in g if str(x).strip()]
+    if len(set(out)) != len(out):
+        raise SmsyncError(f"{where}: duplicate entries in groups")
+    return out
 
 
 def _load_toml(path: Path) -> dict:
@@ -102,6 +122,8 @@ class UserConfig:
     insecure_tls: bool = False
     interval: int = 20
     max_delete: int = 2
+    store: Path | None = None
+    exclude_files: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE_FILES))
     global_: dict = field(default_factory=dict)
     mcp: dict = field(default_factory=dict)
 
@@ -113,22 +135,30 @@ class UserConfig:
     def mcp_server_name(self) -> str:
         return self.mcp.get("server_name") or "smsync"
 
-    def global_target(self) -> Target | None:
+    @property
+    def store_dir(self) -> Path:
+        return self.store or data_dir() / "store"
+
+    def global_view(self) -> View | None:
         g = self.global_
-        mode = _mode(g.get("mode"), f"{self.path} [global]")
-        if mode == "off" or not g.get("group"):
+        where = f"{self.path} [global]"
+        mode = _mode(g.get("mode"), where)
+        groups = _groups(g, where)
+        if mode == "off" or not groups:
             return None
+        mat = str(g.get("materialize") or "link")
+        if mat not in MATERIALIZE:
+            raise SmsyncError(f"{where}: materialize must be one of {MATERIALIZE}")
         links = g.get("claude_links", "~/.claude/skills")
-        return Target(
+        return View(
             label="global",
             dir=expand(g.get("dir") or "~/.agents/skills"),
-            group=g["group"],
+            groups=groups,
             mode=mode,
+            materialize="copy" if mode == "pull" else mat,
             claude_links=expand(links) if links else None,
             include=list(g.get("include") or ["*"]),
             exclude=list(g.get("exclude") or []),
-            exclude_files=list(g.get("exclude_files") or DEFAULT_EXCLUDE_FILES),
-            max_delete=int(g.get("max_delete", self.max_delete)),
             instructions_file=expand(g["instructions"]) if g.get("instructions") else None,
         )
 
@@ -146,6 +176,8 @@ def load_user_config(path: Path | None = None) -> UserConfig:
         insecure_tls=bool(d.get("insecure_tls", False)),
         interval=int(d.get("interval", 20)),
         max_delete=int(d.get("max_delete", 2)),
+        store=expand(d["store"]) if d.get("store") else None,
+        exclude_files=list(d.get("exclude_files") or DEFAULT_EXCLUDE_FILES),
         global_=dict(d.get("global") or {}),
         mcp=dict(d.get("mcp") or {}),
     )
@@ -162,29 +194,32 @@ def write_user_config(hub_url: str, group: str, path: Path | None = None) -> Pat
 @dataclass
 class ProjectConfig:
     root: Path
-    group: str
+    groups: list[str]
     skills_dir: str = ".agents/skills"
     mode: str = "sync"
     claude_links: bool = True
     instructions: str | None = None
     include: list[str] = field(default_factory=lambda: ["*"])
     exclude: list[str] = field(default_factory=list)
-    max_delete: int | None = None
     clients: dict = field(default_factory=lambda: {"claude": True, "kimi": True, "opencode": True})
 
-    def target(self, default_max_delete: int) -> Target | None:
+    @property
+    def group(self) -> str:
+        return self.groups[0]
+
+    def view(self) -> View | None:
         if self.mode == "off":
             return None
-        return Target(
+        return View(
             label=str(self.root),
             dir=self.root / self.skills_dir,
-            group=self.group,
+            groups=list(self.groups),
             mode=self.mode,
+            materialize="copy",  # project skills are committed to git: real files, never symlinks
             claude_links=(self.root / ".claude" / "skills") if self.claude_links else None,
             claude_links_relative=True,
             include=self.include,
             exclude=self.exclude,
-            max_delete=self.max_delete if self.max_delete is not None else default_max_delete,
             instructions_file=(self.root / self.instructions) if self.instructions else None,
             project_root=self.root,
         )
@@ -200,31 +235,34 @@ def find_project_root(start: Path) -> Path | None:
 
 def load_project(root: Path) -> ProjectConfig:
     root = root.resolve()
+    where = str(root / PROJECT_FILE)
     d = _load_toml(root / PROJECT_FILE)
-    if not d.get("group"):
-        raise SmsyncError(f"{root / PROJECT_FILE}: 'group' is required")
+    groups = _groups(d, where)
+    if not groups:
+        raise SmsyncError(f"{where}: 'groups' is required")
     sd = str(d.get("skills_dir") or ".agents/skills")
     if os.path.isabs(sd) or ".." in Path(sd).parts:
-        raise SmsyncError(f"{root / PROJECT_FILE}: skills_dir must be a relative path inside the project")
+        raise SmsyncError(f"{where}: skills_dir must be a relative path inside the project")
     clients = {"claude": True, "kimi": True, "opencode": True}
     clients.update({k: bool(v) for k, v in (d.get("clients") or {}).items()})
     return ProjectConfig(
         root=root,
-        group=str(d["group"]),
+        groups=groups,
         skills_dir=sd,
-        mode=_mode(d.get("mode"), str(root / PROJECT_FILE)),
+        mode=_mode(d.get("mode"), where),
         claude_links=bool(d.get("claude_links", True)),
         instructions=d.get("instructions"),
         include=list(d.get("include") or ["*"]),
         exclude=list(d.get("exclude") or []),
-        max_delete=None if d.get("max_delete") is None else int(d["max_delete"]),
         clients=clients,
     )
 
 
-def write_project_file(root: Path, group: str) -> Path:
+def write_project_file(root: Path, groups: list[str] | str) -> Path:
+    groups = [groups] if isinstance(groups, str) else groups
     p = root / PROJECT_FILE
-    p.write_text(PROJECT_TEMPLATE.format(group=group), encoding="utf-8")
+    text = PROJECT_TEMPLATE.replace('groups = ["{group}"]', "groups = " + json.dumps(groups, ensure_ascii=False))
+    p.write_text(text, encoding="utf-8")
     return p
 
 

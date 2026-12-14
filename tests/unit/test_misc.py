@@ -71,6 +71,12 @@ class ClientTests(Tmp):
             clients.merge_entry(p, "opencode", "smsync", {"url": "u"})
         self.assertIn("comment", p.read_text())
 
+    def test_multiple_groups_get_one_entry_each(self):
+        clients.write_project(self.root, {"kimi": True}, "https://h", ["proj", "ml"], "V", "smsync")
+        d = json.loads((self.root / ".kimi-code" / "mcp.json").read_text())["mcpServers"]
+        self.assertEqual(d["smsync"]["url"], "https://h/mcp/proj")
+        self.assertEqual(d["smsync-ml"]["url"], "https://h/mcp/ml")
+
     def test_dry_run_does_not_write(self):
         clients.write_project(self.root, {"claude": True}, "https://h", "g", "V", "smsync", dry=True)
         self.assertFalse((self.root / ".mcp.json").exists())
@@ -81,19 +87,32 @@ class ConfigTests(Tmp):
         p = write_user_config("https://hub.example/", "common")
         cfg = load_user_config(p)
         self.assertEqual(cfg.hub_url, "https://hub.example")
-        t = cfg.global_target()
-        self.assertEqual(t.group, "common")
-        self.assertEqual(t.dir, Path("~/.agents/skills").expanduser())
-        self.assertEqual(t.state_key, "global")
+        v = cfg.global_view()
+        self.assertEqual(v.groups, ["common"])
+        self.assertEqual(v.materialize, "link")
+        self.assertEqual(v.dir, Path("~/.agents/skills").expanduser())
+        self.assertEqual(v.key, "global")
+
+    def test_legacy_single_group_key(self):
+        p = self.root / "c.toml"
+        p.write_text('hub_url = "https://h"\n[global]\ngroup = "common"\n')
+        self.assertEqual(load_user_config(p).global_view().groups, ["common"])
+
+    def test_pull_view_is_always_copy(self):
+        p = self.root / "c.toml"
+        p.write_text('hub_url = "https://h"\n[global]\ngroups = ["a"]\nmode = "pull"\n')
+        self.assertEqual(load_user_config(p).global_view().materialize, "copy")
 
     def test_project_file(self):
-        write_project_file(self.root, "proj")
+        write_project_file(self.root, ["proj", "ml"])
         pc = load_project(self.root)
-        t = pc.target(2)
+        t = pc.view()
+        self.assertEqual(t.groups, ["proj", "ml"])
+        self.assertEqual(t.materialize, "copy")
         self.assertEqual(t.dir, self.root.resolve() / ".agents" / "skills")
         self.assertEqual(t.claude_links, self.root.resolve() / ".claude" / "skills")
         self.assertTrue(t.claude_links_relative)
-        self.assertTrue(t.state_key.startswith("project-"))
+        self.assertTrue(t.key.startswith("project-"))
         self.assertEqual(pc.clients, {"claude": True, "kimi": True, "opencode": True})
 
     def test_project_rejects_escaping_skills_dir(self):
@@ -102,7 +121,7 @@ class ConfigTests(Tmp):
             load_project(self.root)
 
     def test_bad_mode(self):
-        (self.root / "smsync.toml").write_text('group = "g"\nmode = "both"\n')
+        (self.root / "smsync.toml").write_text('groups = ["g"]\nmode = "push"\n')
         with self.assertRaises(SmsyncError):
             load_project(self.root)
 

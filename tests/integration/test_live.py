@@ -22,9 +22,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from smsync import clients
-from smsync.config import Target
-from smsync.engine import Engine
+from smsync.config import DEFAULT_EXCLUDE_FILES, View
 from smsync.hub import Credentials, Hub, file_digests
+from smsync.sync import Syncer
 
 HUB = os.environ.get("SMSYNC_IT_HUB")
 
@@ -101,73 +101,97 @@ class LiveHubTest(unittest.TestCase):
         cls.tmp.cleanup()
         assert not leftovers, leftovers
 
-    def machine(self, name, group):
-        t = Target(
-            label=name,
-            dir=self.root / name / "skills",
-            group=group["name"],
-            claude_links=self.root / name / "claude",
-            max_delete=5,
+    def machine(self, name, *views):
+        """views: (kind, groups) with kind 'personal' (link view) or 'project' (copy view)."""
+        r = self.root / name
+        vs = []
+        for kind, groups in views:
+            if kind == "personal":
+                vs.append(View("global", r / "skills", [g["name"] for g in groups], claude_links=r / "claude"))
+            else:
+                pr = r / "proj"
+                vs.append(
+                    View(
+                        str(pr),
+                        pr / ".agents" / "skills",
+                        [g["name"] for g in groups],
+                        materialize="copy",
+                        project_root=pr,
+                    )
+                )
+        return Syncer(
+            self.hub, vs, r / "store", list(DEFAULT_EXCLUDE_FILES), max_delete=5, debounce=False, state_root=r / "state"
         )
-        return Engine(self.hub, t, debounce=False, state_root=self.root / name / "state")
 
-    def cycle(self, e):
+    def cycle(self, s):
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-            return [
-                (a.kind, a.name)
-                for a in e.cycle(self.hub.list_skills(), {g["name"]: g for g in self.hub.list_groups()})
-            ]
+            return [(a.kind, a.name) for a in s.cycle()]
 
-    def write(self, e, name, body, extra=None):
-        d = e.t.dir / name
+    def write(self, view, name, body, extra=None):
+        d = view.dir / name
         d.mkdir(parents=True, exist_ok=True)
         (d / "SKILL.md").write_text(f"---\nname: {name}\ndescription: smsync IT\n---\n{body}\n")
         for rel, data in (extra or {}).items():
             (d / rel).parent.mkdir(parents=True, exist_ok=True)
             (d / rel).write_bytes(data)
 
+    def skill(self, n):
+        return next((s for s in self.hub.list_skills() if s["name"] == n), None)
+
     def test_full_flow(self):
         n = self.tag + "-alpha"
-        a, b = self.machine("a", self.g1), self.machine("b", self.g1)
+        a = self.machine("a", ("personal", [self.g1]))
+        b = self.machine("b", ("personal", [self.g1]))
+        av, bv = a.views[0].v, b.views[0].v
 
-        # upload -> published to the group -> other machine downloads
-        self.write(a, n, "v1", {"scripts/run.sh": b"#!/bin/sh\necho ok\n"})
-        self.assertEqual(self.cycle(a), [("upload", n)])
-        s = next(s for s in self.hub.list_skills() if s["name"] == n)
+        # new skill in a's personal view -> store -> hub, published to g1 -> b downloads
+        self.write(av, n, "v1", {"scripts/run.sh": b"#!/bin/sh\necho ok\n"})
+        self.assertEqual(self.cycle(a), [("upload-new", n)])
+        self.assertTrue((av.dir / n).is_symlink())
+        s = self.skill(n)
         self.assertEqual(s["groupIds"], [self.g1["id"]])
         self.assertTrue(s["enabled"])
         self.assertEqual(self.cycle(b), [("download", n)])
-        self.assertTrue(os.access(b.t.dir / n / "scripts/run.sh", os.X_OK))
+        self.assertTrue(os.access(bv.dir / n / "scripts/run.sh", os.X_OK))
         self.assertEqual((self.cycle(a), self.cycle(b)), ([], []))
 
-        # edit on b, pull on a
-        self.write(b, n, "v2")
+        # edit through b's link, a downloads
+        self.write(bv, n, "v2")
         self.assertEqual(self.cycle(b), [("upload", n)])
         self.assertEqual(self.cycle(a), [("download", n)])
-        self.assertIn("v2", (a.t.dir / n / "SKILL.md").read_text())
+        self.assertIn("v2", (av.dir / n / "SKILL.md").read_text())
 
-        # shared with a second group: deleting it in g2's dir only unpublishes from g2
-        p = self.machine("p", self.g2)
-        s = next(s for s in self.hub.list_skills() if s["name"] == n)
-        self.hub.set_publication(s, groupIds=[self.g1["id"], self.g2["id"]])
+        # project on machine p: primary g2 + shared g1 -> the g1 skill appears as a real copy
+        p = self.machine("p", ("project", [self.g2, self.g1]))
+        pv = p.views[0].v
         self.assertEqual(self.cycle(p), [("download", n)])
-        p.local.remove_skill(n)
-        self.assertEqual(self.cycle(p), [("remove-from-group", n)])
-        s = next(s for s in self.hub.list_skills() if s["name"] == n)
-        self.assertEqual(s["groupIds"], [self.g1["id"]])
+        self.assertFalse((pv.dir / n).is_symlink())
+        # deleting a shared skill in the project restores it, the hub is untouched
+        import shutil
+
+        shutil.rmtree(pv.dir / n)
+        self.cycle(p)
+        self.assertTrue((pv.dir / n / "SKILL.md").is_file())
+        self.assertEqual(self.skill(n)["groupIds"], [self.g1["id"]])
+        # a new project skill goes to g2 only
+        m = self.tag + "-proj"
+        self.write(pv, m, "p1")
+        self.assertIn(("upload-new", m), self.cycle(p))
+        self.assertEqual(self.skill(m)["groupIds"], [self.g2["id"]])
+        self.assertFalse((av.dir / m).exists())
 
         # binary file: upload works, download is skipped but never deleted on the hub
-        self.write(a, n, "v3", {"blob.bin": bytes(range(256))})
+        self.write(av, n, "v3", {"blob.bin": bytes(range(256))})
         self.assertEqual(self.cycle(a), [("upload", n)])
         self.assertEqual(self.cycle(b), [("download", n)])
-        self.assertFalse((b.t.dir / n / "blob.bin").exists())
+        self.assertFalse((bv.dir / n / "blob.bin").exists())
         self.assertEqual(self.cycle(b), [])
-        self.assertIn("blob.bin", file_digests(next(s for s in self.hub.list_skills() if s["name"] == n)))
+        self.assertIn("blob.bin", file_digests(self.skill(n)))
 
         # instructions
         f = self.root / "instructions.md"
         f.write_text("call mcphub_list_skills first")
-        a.t.instructions_file = f
+        av.instructions_file = f
         self.cycle(a)
         g = next(g for g in self.hub.list_groups() if g["id"] == self.g1["id"])
         self.assertEqual(g.get("instructions"), "call mcphub_list_skills first")
@@ -183,15 +207,17 @@ class LiveHubTest(unittest.TestCase):
             next(x for x in self.hub.list_keys() if x["id"] == k["id"]), allowedGroups=[self.g1["id"], self.g2["id"]]
         )
         self.assertEqual(_mcp_status(f"{HUB}/mcp/{self.g2['name']}", k["token"])[0], 200)
-
-        # generated client config URL is the group route
         self.assertEqual(clients.group_url(HUB, self.g1["name"]), f"{HUB.rstrip('/')}/mcp/{self.g1['name']}")
 
-        # delete locally -> deleted on hub (no other group) -> removed on b
-        a.local.remove_skill(n)
-        self.assertEqual(self.cycle(a), [("remove-from-group", n)])
-        self.assertFalse(any(s["name"] == n for s in self.hub.list_skills()))
-        self.assertEqual(self.cycle(b), [("delete-local", n)])
+        # delete in a's view -> deleted on the hub (no other group) -> gone on b and in the project
+        os.unlink(av.dir / n)
+        self.assertEqual(self.cycle(a), [("unpublish", n)])
+        self.assertIsNone(self.skill(n))
+        self.assertIn(("delete-store", n), self.cycle(b))
+        self.assertFalse(os.path.lexists(bv.dir / n))
+        acts = self.cycle(p)
+        self.assertIn(("delete-store", n), acts)
+        self.assertFalse((pv.dir / n).exists())
 
 
 if __name__ == "__main__":

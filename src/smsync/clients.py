@@ -95,34 +95,38 @@ def merge_entry(path: Path, client: str, name: str, entry: dict | None, dry: boo
     return status
 
 
+def server_entries(name: str, groups: list[str]) -> list[tuple[str, str]]:
+    """(entry name, group) pairs: the first group gets `name`, the others `name-<group>`."""
+    return [(name if i == 0 else f"{name}-{g}", g) for i, g in enumerate(groups)]
+
+
 def write_project(
-    root: Path, enabled: dict, hub_url: str, group: str, env_var: str, name: str, dry: bool = False
+    root: Path, enabled: dict, hub_url: str, groups: list[str] | str, env_var: str, name: str, dry: bool = False
 ) -> list[tuple[str, Path, str]]:
-    url = group_url(hub_url, group)
+    groups = [groups] if isinstance(groups, str) else groups
     out = []
     for client, path in project_paths(root).items():
-        if enabled.get(client):
-            out.append((client, path, merge_entry(path, client, name, entry_for(client, url, env_var), dry)))
+        if not enabled.get(client):
+            continue
+        for entry_name, g in server_entries(name, groups):
+            entry = entry_for(client, group_url(hub_url, g), env_var)
+            out.append((client, path, merge_entry(path, client, entry_name, entry, dry)))
     return out
 
 
 def write_user(
-    clients: list[str], hub_url: str, group: str, env_var: str, name: str, dry: bool = False
+    clients: list[str], hub_url: str, groups: list[str] | str, env_var: str, name: str, dry: bool = False
 ) -> list[tuple[str, str, str]]:
-    url = group_url(hub_url, group)
+    groups = [groups] if isinstance(groups, str) else groups
     out = []
     paths = user_paths()
     for client in clients:
-        if client in paths:
-            out.append(
-                (
-                    client,
-                    str(paths[client]),
-                    merge_entry(paths[client], client, name, entry_for(client, url, env_var), dry),
-                )
-            )
-        elif client == "claude":
-            out.append((client, "claude mcp (user scope)", _claude_user(name, entry_for("claude", url, env_var), dry)))
+        for entry_name, g in server_entries(name, groups):
+            entry = entry_for(client, group_url(hub_url, g), env_var)
+            if client in paths:
+                out.append((client, str(paths[client]), merge_entry(paths[client], client, entry_name, entry, dry)))
+            elif client == "claude":
+                out.append((client, f"claude mcp {entry_name} (user scope)", _claude_user(entry_name, entry, dry)))
     return out
 
 
