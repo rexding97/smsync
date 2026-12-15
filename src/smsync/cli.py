@@ -398,6 +398,9 @@ def _skip_no_mcp(keys: list[str]) -> list[str]:
     return out
 
 
+_NO_CHANGE = ("unchanged", "present", "exists")
+
+
 def _edits_files(client: str) -> bool:
     m = agents.AGENTS[client].mcp
     return m.user_cli or m.fmt in ("json", "toml")
@@ -444,7 +447,7 @@ def cmd_clients_write(a) -> int:
 
     if not a.dry_run and not a.yes and sys.stdin.isatty():
         # show what would change in files smsync edits, and ask first
-        plan = [r for r in run([k for k in keys if _edits_files(k)], True) if r[2] not in ("unchanged", "present")]
+        plan = [r for r in run([k for k in keys if _edits_files(k)], True) if r[2] not in _NO_CHANGE]
         if plan:
             for client, where, st in plan:
                 print(f"  {client:9} {st:10} {where}")
@@ -454,7 +457,7 @@ def cmd_clients_write(a) -> int:
     for client, where, st in run(keys, a.dry_run):
         log(f"{client:9} {st:10} {where}")
         note = agents.AGENTS[client].mcp.note
-        if note and st not in ("unchanged", "present"):
+        if note and st not in _NO_CHANGE:
             log(f"{'':9} {'':10} note: {note}")
     log(f"clients read the key from ${cfg.mcp_env_var}; make sure it is exported (smsync env)")
     return 0

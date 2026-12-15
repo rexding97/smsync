@@ -349,6 +349,16 @@ class CliTests(Tmp):
             with mock.patch("builtins.input", side_effect=AssertionError("asked although nothing changes")):
                 self.assertEqual(main(["clients", "write", "--user"]), 0)
 
+    def test_claude_dry_run_reports_an_existing_entry(self):
+        ok = mock.Mock(returncode=0)
+        with (
+            mock.patch("shutil.which", return_value="/bin/claude"),
+            mock.patch("subprocess.run", return_value=ok) as run,
+        ):
+            res = clients.write_user(["claude"], "https://h", ["g"], "V", "smsync", dry=True)
+        self.assertEqual(res[0][2], "exists")
+        self.assertEqual(run.call_args[0][0][:3], ["claude", "mcp", "get"])  # looked, never added
+
     def test_skill_install_uses_bundled_skill(self):
         with redirect_stdout(StringIO()):
             self.assertEqual(main(["skill", "install", "--dir", str(self.root / "sk")]), 0)

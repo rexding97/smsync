@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `clients write` no longer asks for confirmation when Claude Code already has the entry (the
+  dry run did not check `claude mcp get`).
+
 ## 0.4.0 - 2026-12-15
 
 - Agent detection: `agents = "auto"` (the default for new configs) uses the agents installed on

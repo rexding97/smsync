@@ -325,9 +325,10 @@ def _claude_user(name: str, entry: dict, dry: bool) -> str:
     if not shutil.which("claude"):
         log("claude CLI not found; run this yourself:", " ".join(cmd[:-1]), f"'{cmd[-1]}'")
         return "manual"
+    exists = subprocess.run(["claude", "mcp", "get", name], capture_output=True).returncode == 0
     if dry:
-        return "would run claude mcp add-json"
-    if subprocess.run(["claude", "mcp", "get", name], capture_output=True).returncode == 0:
+        return "exists" if exists else "would run claude mcp add-json"
+    if exists:
         # never remove a working entry just to re-add it: if add-json then failed, the user would lose it
         log(
             f"Claude Code already has an MCP server named {name!r}; leaving it. To replace it run:",
