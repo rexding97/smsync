@@ -27,6 +27,7 @@ class FakeHub:
         self.content: dict[str, dict[str, bytes]] = {}
         self.groups: dict[str, dict] = {}
         self.calls: list[str] = []
+        self.keys: dict[str, dict] = {}
 
     # helpers for tests ---------------------------------------------------
     def add_group(self, name: str) -> dict:
@@ -92,6 +93,27 @@ class FakeHub:
         if not _is_text(b):
             raise BinaryFile(path)
         return b
+
+    def list_keys(self):
+        return [dict(k) for k in self.keys.values()]
+
+    def create_key(self, name, access_type="all", groups=None):
+        k = {
+            "id": "k-" + uuid.uuid4().hex[:8],
+            "name": name,
+            "enabled": True,
+            "accessType": access_type,
+            "allowedGroups": list(groups or []),
+            "allowedServers": [],
+            "token": "tok-" + uuid.uuid4().hex,
+        }
+        self.keys[k["id"]] = k
+        return dict(k)
+
+    def update_key(self, key, **changes):
+        self.calls.append(f"key {key['name']}")
+        self.keys[key["id"]].update(changes)
+        return dict(self.keys[key["id"]])
 
     def list_groups(self):
         return [dict(g) for g in self.groups.values()]

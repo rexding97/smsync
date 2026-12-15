@@ -29,6 +29,7 @@ from .config import (
     write_user_config,
 )
 from .hub import Credentials, Hub, HubError
+from .keys import sync_mcp_key_scope, wanted_groups
 from .sync import Syncer
 from .util import SmsyncError, atomic_write, config_dir, data_dir, log, read_json, set_verbose, warn
 
@@ -160,8 +161,11 @@ def cmd_sync(a) -> int:
     elif a.global_only:
         only = {"global"}
     lock = None if a.dry_run else _lock()
-    s = _syncer(cfg, _hub(cfg), dry_run=a.dry_run, debounce=False, force_upload=set(a.force_upload or []), only=only)
+    hub = _hub(cfg)
+    s = _syncer(cfg, hub, dry_run=a.dry_run, debounce=False, force_upload=set(a.force_upload or []), only=only)
     acts = s.cycle()
+    if not a.dry_run:
+        _auto_key_scope(hub, [vs.v for vs in s.views], {})
     log(("planned" if a.dry_run else "done") + f": {len(acts)} change(s), {len(s.views)} view(s)")
     del lock
     return 0
@@ -171,6 +175,8 @@ def cmd_daemon(a) -> int:
     lock = _lock()
     syncer: Syncer | None = None
     stamp = None
+    key_memo: dict = {}
+    cycles = 0
     cfg = load_user_config()
     log(f"smsync {__version__} daemon started (hub {cfg.hub_url}, every {cfg.interval}s)")
     while True:
@@ -185,7 +191,11 @@ def cmd_daemon(a) -> int:
                     fresh.adopt_runtime(syncer)
                 syncer, stamp = fresh, new_stamp
                 log("views:", "; ".join(f"{vs.v.dir} <- {','.join(vs.v.groups)} ({vs.v.mode})" for vs in syncer.views))
+                cycles = 0
             syncer.cycle()
+            if cycles % max(1, 600 // max(5, cfg.interval)) == 0:  # on (re)load, then about every 10 minutes
+                _auto_key_scope(syncer.hub, [vs.v for vs in syncer.views], key_memo)
+            cycles += 1
         except SmsyncError as e:
             warn(f"cycle failed: {e}")
         except Exception as e:  # never let the daemon die on an unexpected error
@@ -240,7 +250,10 @@ def cmd_project_init(a) -> int:
     for g in groups[1:]:
         _ensure_group(hub, g, create=False)
     save_projects(registered_projects() + [root])
-    log(f"registered {root} (groups {groups}). Next: smsync key ensure && smsync clients write --project {root}")
+    log(
+        f"registered {root} (groups {groups}). Next: smsync clients write --project {root} "
+        "(the service widens this machine's MCP key to these groups by itself)"
+    )
     return 0
 
 
@@ -287,10 +300,6 @@ def cmd_group_create(a) -> int:
 
 
 # ------------------------------------------------------------------ keys & env
-def _all_group_names(cfg) -> list[str]:
-    return sorted({g for v in _views(cfg) for g in v.groups})
-
-
 def env_file() -> Path:
     return config_dir() / "env"
 
@@ -298,33 +307,53 @@ def env_file() -> Path:
 def cmd_key_ensure(a) -> int:
     cfg = load_user_config()
     hub = _hub(cfg)
+    views = _views(cfg)
+    wanted = wanted_groups(views)
     groups = _groups_by_name(hub)
-    wanted = _all_group_names(cfg)
     missing = [g for g in wanted if g not in groups]
     if missing:
         raise SmsyncError(f"groups missing on the hub: {missing} (smsync group create <name>)")
-    gids = sorted(groups[g]["id"] for g in wanted)
     creds = load_credentials_file()
     existing = {k["id"]: k for k in hub.list_keys()}
     key = existing.get(creds.get("mcp_key_id") or "")
     if key and creds.get("mcp_token"):
-        if sorted(key.get("allowedGroups") or []) != gids or key.get("accessType") != "groups":
-            hub.update_key(key, accessType="groups", allowedGroups=gids)
-            log(f"updated MCP key scope -> groups {wanted}")
+        if key.get("accessType") != "groups":  # explicit command: restore least privilege
+            hub.update_key(key, accessType="groups", allowedGroups=sorted(groups[g]["id"] for g in wanted))
+            log(f"MCP key was {key.get('accessType')!r}; scoped back to groups {wanted}")
         else:
-            log(f"MCP key already covers {wanted}")
+            st, _ = sync_mcp_key_scope(hub, views, creds)
+            log(f"updated MCP key scope -> groups {wanted}" if st == "updated" else f"MCP key already covers {wanted}")
     else:
         name = f"smsync-mcp@{HOST}"
         for k in existing.values():
             if k.get("name") == name:
                 hub.delete_key(k["id"])
-        key = hub.create_key(name, "groups", gids)
+        key = hub.create_key(name, "groups", sorted(groups[g]["id"] for g in wanted))
         creds.update(mcp_token=key["token"], mcp_key_id=key["id"])
         save_credentials_file(creds)
         log(f"created MCP key {name!r} scoped to groups {wanted}")
     atomic_write(env_file(), f"{cfg.mcp_env_var}={creds['mcp_token']}\n".encode(), 0o600)
     log(f'wrote {env_file()} (load it with: eval "$(smsync env)")')
     return 0
+
+
+def _auto_key_scope(hub: Hub, views, memo: dict) -> None:
+    """Daemon/sync helper: keep the MCP key scoped to the views' groups; warn once per state."""
+    try:
+        st, missing = sync_mcp_key_scope(hub, views)
+    except Exception as e:
+        warn(f"MCP key scope check failed: {e}")
+        return
+    if st == "updated":
+        log(f"MCP key scope updated -> groups {wanted_groups(views)}")
+    note = None
+    if st == "gone":
+        note = "the MCP key was deleted on the hub; run `smsync key ensure` to create a new one"
+    elif missing:
+        note = f"MCP key does not cover groups missing on the hub yet: {missing}"
+    if note and memo.get("note") != note:
+        warn(note)
+    memo["note"] = note
 
 
 def cmd_env(a) -> int:

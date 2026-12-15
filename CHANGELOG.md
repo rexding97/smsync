@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.1 - 2026-12-15
+
+- The MCP key now follows the configuration automatically: `smsync sync` and the daemon (on start,
+  on config changes and about every 10 minutes) scope `smsync-mcp@<host>` to exactly the groups
+  of all views, widening it when a project is added and narrowing it when one is removed. Groups
+  that do not exist yet are added once they are created. smsync never creates a key on its own
+  and leaves a key alone that was switched to another access type in the web UI
+  (`smsync key ensure` restores least privilege explicitly).
+
 ## 0.2.0 - 2026-12-15
 
 Local store + views: MCPHub groups are projected onto local directories.

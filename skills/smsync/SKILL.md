@@ -84,7 +84,7 @@ Run inside the project repository:
 smsync project init --group <name> [--group <shared>...]
                                        # writes smsync.toml (groups = [...]); creates the first group
                                        # if needed (shared groups must exist); registers the project
-smsync key ensure                      # widen this machine's MCP key to the new group
+smsync key ensure                      # optional: the service widens the MCP key by itself
 smsync clients write --project         # .mcp.json, .kimi-code/mcp.json, opencode.json (no secrets inside)
 smsync sync --project --dry-run && smsync sync --project
 git add smsync.toml .agents/skills .claude/skills .mcp.json .kimi-code/mcp.json opencode.json

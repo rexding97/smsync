@@ -72,6 +72,10 @@ smsync skill install                           # optional: add the smsync skill 
 
 ### MCP access for clients
 
+The MCP key is scoped to exactly the groups your views use (least privilege). After the first
+`smsync key ensure`, `smsync sync` and the service keep that scope in line with your
+configuration: adding a project widens it, removing one narrows it.
+
 ```bash
 smsync key ensure                              # group-scoped key -> ~/.config/smsync/env (mode 600)
 echo 'eval "$(smsync env)"' >> ~/.bashrc       # exports $SMSYNC_MCP_TOKEN in new shells
@@ -84,7 +88,7 @@ smsync clients write --user                    # optional: user-level entries fo
 cd my-project
 smsync project init --group my-project --group ml   # smsync.toml (groups = ["my-project", "ml"])
                                                      # creates my-project, registers the project
-smsync key ensure                              # extend this machine's key to the new group
+smsync key ensure                              # optional: the service widens the key on its own
 smsync clients write --project                 # .mcp.json, .kimi-code/mcp.json, opencode.json
 smsync sync --project
 git add smsync.toml .agents .claude .mcp.json .kimi-code/mcp.json opencode.json
@@ -193,7 +197,7 @@ Credentials live in `~/.config/smsync/credentials.json` (mode 600). Environment 
 | `daemon`, `service install/uninstall/status` | background sync |
 | `project init/add/remove/list` | per-project sync |
 | `group list/create` | MCPHub groups |
-| `key ensure`, `env` | group-scoped MCP key for AI clients |
+| `key ensure`, `env` | group-scoped MCP key for AI clients (kept in scope automatically) |
 | `clients write [--project] [--user] [--clients ...]` | write MCP client configs |
 | `skill list`, `skill groups NAME --add G --remove G` | inspect / change group membership |
 | `skill install` | install the bundled smsync skill |

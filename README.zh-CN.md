@@ -52,7 +52,7 @@ smsync service install                         # 后台常驻
 smsync skill install                           # 可选：安装 smsync 自己的 skill
 ```
 
-客户端访问 MCP：
+客户端访问 MCP（key 只授权你的视图用到的分组；首次 `key ensure` 之后，注册或移除项目时，后台服务会自动扩大或收窄授权）：
 
 ```bash
 smsync key ensure                              # 分组级 key -> ~/.config/smsync/env（600）
