@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 - 2026-12-15
 
 - `clients write` no longer asks for confirmation when Claude Code already has the entry (the
   dry run did not check `claude mcp get`).
