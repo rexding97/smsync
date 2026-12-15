@@ -18,7 +18,7 @@ the source of truth.
    view: [common]       view: [proj-a, ml]          view: [proj-b, ml]
    symlinks             real copies (in git)        real copies (in git)
 
- Claude Code / Kimi Code / OpenCode ──> /mcp/<group>  (group-scoped key from $SMSYNC_MCP_TOKEN)
+ Claude Code / Codex / Cursor / Copilot / ... ──> /mcp/<group>  (group-scoped key from $SMSYNC_MCP_TOKEN)
 ```
 
 - **Hub groups become local views.** A local *store* holds one copy of every skill in the groups
@@ -33,8 +33,10 @@ the source of truth.
   on every machine.
 - **Per-project skills and MCP servers**: one `smsync.toml` in the repo lists the project's
   groups. Project skills are real files in `.agents/skills`, committed with the code.
-- **Client configs without secrets**: writes MCP entries for Claude Code (`.mcp.json`),
-  Kimi Code (`.kimi-code/mcp.json`) and OpenCode (`opencode.json`) that read a group-scoped key
+- **30+ agents**: Claude Code, Codex, Cursor, Copilot, Gemini CLI, Kimi Code, OpenCode, Qwen
+  Code, Kiro, CodeBuddy, Trae, Qoder and more (see [Supported agents](#supported-agents)).
+- **Client configs without secrets**: writes MCP entries for each agent
+  that read a group-scoped key
   from an environment variable, so the files are safe to commit.
 - **One key per machine, no stored password**: `smsync login` trades your password for a
   per-machine hub key once.
@@ -45,10 +47,90 @@ the source of truth.
 
 ## Why
 
-Claude Code reads `~/.claude/skills`, Kimi Code and OpenCode read `~/.agents/skills` (plus their
+Claude Code reads `~/.claude/skills`, Kimi Code, OpenCode and Codex read `~/.agents/skills` (plus their
 own directories), and each keeps MCP servers in its own file format. Keeping several machines
 and projects consistent by hand does not scale. MCPHub already aggregates MCP servers into
 groups and can host skills; smsync connects your local directories and clients to it.
+
+### A stopgap, by design
+
+smsync exists because agents do not yet fully support skills at the MCP level. A hub can serve
+skills, but today's agents still expect skills as files in local directories, and the support
+they do have for skills delivered through MCP is incomplete and awkward to use. smsync bridges
+that gap by mirroring hub skills into local directories.
+
+Once agents support MCP-level skills properly, the project will stop receiving updates. Existing
+releases will keep working, but no new features or fixes are planned after that point.
+
+## Supported agents
+
+Pick the agents you use with `agents = [...]` in `~/.config/smsync/config.toml` (personal skills,
+`smsync clients write --user`) and with `[clients]` in a project's `smsync.toml` (project MCP
+files and project skill links). `smsync agents` prints the same table for your machine.
+
+- **Skills**: almost every agent reads the cross-agent directories `~/.agents/skills` and
+  `<project>/.agents/skills`, which are smsync's views already. For the others smsync symlinks
+  each skill into the agent's own directory ("linked").
+- **MCP**: entries point at `<hub>/mcp/<group>` and reference the key through `$SMSYNC_MCP_TOKEN`
+  in the syntax each agent understands (`${VAR}`, `${env:VAR}`, `{env:VAR}`, `bearer_token_env_var`,
+  ...). JSON and TOML files are edited in place (only smsync's own entries; other content and
+  comments are kept). For YAML or TOML-array files smsync prints a snippet to paste ("snippet").
+  Agents whose MCP config cannot read the key from an environment variable get no MCP entry:
+  smsync never writes the key into a file.
+
+| Agent | Key | Skills | MCP (user) | MCP (project) | Notes |
+| --- | --- | --- | --- | --- | --- |
+| Claude Code | `claude` | `~/.claude/skills`, `.claude/skills` (linked) | via `claude mcp` | `.mcp.json` | |
+| Codex | `codex` | `~/.agents/skills` | `~/.codex/config.toml` | `.codex/config.toml` | project file only in trusted projects |
+| Kimi Code | `kimi` | `~/.agents/skills` | `~/.kimi-code/mcp.json` | `.kimi-code/mcp.json` | |
+| OpenCode | `opencode` | `~/.agents/skills` | `~/.config/opencode/opencode.json` | `opencode.json` | |
+| Cursor / Grok Build IDE | `cursor` | `~/.agents/skills` | `~/.cursor/mcp.json` | `.cursor/mcp.json` | also `cursor-agent` |
+| Grok Build terminal UI | `grok` | `~/.agents/skills` | `~/.grok/config.toml` | `.grok/config.toml` | xAI's `grok`; project file only in trusted folders |
+| GitHub Copilot | `copilot` | `~/.agents/skills` | `~/.copilot/mcp-config.json` | `.github/mcp.json` | Copilot CLI and VS Code; see below |
+| Gemini CLI | `gemini` | `~/.agents/skills` | `~/.gemini/settings.json` | `.gemini/settings.json` | |
+| Devin Desktop / Windsurf | `devin` | `~/.agents/skills` | `~/.config/devin/mcp_config.json` | `.devin/mcp_config.json` | Devin Local and `devin` CLI |
+| Cline | `cline` | `~/.agents/skills` | `~/.cline/data/settings/cline_mcp_settings.json` | – | `${env:VAR}` works in the VS Code extension, not the `cline` CLI |
+| Kilo Code | `kilo` | `~/.agents/skills` | `~/.config/kilo/kilo.jsonc` | – | Kilo ignores env references in project config |
+| Augment (Auggie) | `auggie` | `~/.agents/skills` | `~/.augment/settings.json` | `.augment/settings.json` | |
+| Kiro | `kiro` | `~/.kiro/skills`, `.kiro/skills` (linked) | `~/.kiro/settings/mcp.json` | `.kiro/settings/mcp.json` | Kiro IDE: add the variable to "Mcp Approved Env Vars" |
+| Qwen Code | `qwen` | `~/.agents/skills` | `~/.qwen/settings.json` | `.qwen/settings.json` | |
+| CodeBuddy Code (Tencent) | `codebuddy` | `~/.codebuddy/skills`, `.codebuddy/skills` (linked) | `~/.codebuddy/.mcp.json` | `.mcp.json` | CLI; the CodeBuddy IDE does not expand env vars |
+| MiMo Code (Xiaomi) | `mimo` | `~/.agents/skills` | `~/.config/mimocode/mimocode.jsonc` | `.mimocode/mimocode.jsonc` | |
+| Pi | `pi` | `~/.agents/skills` | `~/.pi/agent/mcp.json` | `.pi/mcp.json` | project files only in trusted projects |
+| Factory Droid | `droid` | `~/.agents/skills` | `~/.factory/mcp.json` | `.factory/mcp.json` | |
+| Amp | `amp` | `~/.agents/skills` | `~/.config/amp/settings.json` | `.amp/settings.json` | |
+| Crush | `crush` | `~/.agents/skills` | `~/.config/crush/crush.json` | `.crush.json` | |
+| Warp | `warp` | `~/.agents/skills` | `~/.warp/.mcp.json` | `.warp/.mcp.json` | the GUI app must see the variable |
+| Hermes Agent | `hermes` | `~/.hermes/skills` (linked) | `~/.hermes/config.yaml` (snippet) | – | or add `~/.agents/skills` to `skills.external_dirs` |
+| Goose | `goose` | `~/.agents/skills` | `~/.config/goose/config.yaml` (snippet) | – | |
+| Mistral Vibe | `vibe` | `~/.agents/skills` | `~/.vibe/config.toml` (snippet) | `.vibe/config.toml` (snippet) | |
+| DeepSeek Harness | `dsh` | `~/.agents/skills` | `~/.dsh/cordis.patch.yml` (snippet) | – | developer preview |
+| Qoder | `qoder` | `~/.qoder/skills`, `.qoder/skills` (linked) | – | – | MCP env syntax undocumented |
+| Qoder CN (formerly Lingma) | `qoder-cn` | `~/.qoder-cn/skills`, `.qoder/skills` (linked) | – | – | MCP env syntax undocumented |
+| TRAE / TRAE CN | `trae`, `trae-cn` | `~/.trae/skills` or `~/.trae-cn/skills`, `.trae/skills` (linked) | – | – | MCP config cannot read env vars |
+| ZCode (Z.ai) | `zcode` | `~/.zcode/skills`, `.zcode/skills` (linked) | – | – | MCP env syntax undocumented |
+| Google Antigravity | `antigravity` | `~/.gemini/config/skills` (linked) | – | – | MCP config cannot read env vars |
+| JetBrains Junie | `junie` | `~/.agents/skills` | – | – | env vars in headers not on stable yet |
+| OpenHands CLI | `openhands` | `~/.agents/skills` | – | – | MCP config cannot read env vars |
+| grok-cli (community) | `grok-cli` | `~/.agents/skills` | – | – | MCP config cannot read env vars |
+
+Things to know:
+
+- Several agents also read other agents' files: Grok Build merges `.cursor/mcp.json`, `.mcp.json`
+  and `~/.claude.json`; Warp, MiMo Code and Copilot can pick up Claude Code's `.mcp.json`. The same
+  server may then show up twice; disabling one agent in `[clients]` avoids it.
+- Copilot reads a same-named server from `.mcp.json` before `.github/mcp.json`, and requires a
+  `tools` field that Claude Code's entry lacks. In projects used with both, rename one entry or
+  let Copilot use its user-level config.
+- Desktop apps started from a launcher may not see variables exported in your shell profile;
+  export `SMSYNC_MCP_TOKEN` in a place they read (for example `~/.config/environment.d/` on Linux
+  or `launchctl setenv` on macOS).
+- Not covered because they are discontinued: iFlow CLI (shut down 2026-04, moved to Qoder),
+  Roo Code (shut down 2026-05) and Continue. TRAE CLI's remote MCP options are undocumented.
+
+Agent paths and formats were checked against each agent's documentation or source in
+December 2026. Agents change fast: if one moved, `smsync clients write --dry-run` shows the
+files involved, and an issue or PR is welcome.
 
 ## Install
 
@@ -92,10 +174,14 @@ cd my-project
 smsync project init --group my-project --group ml   # smsync.toml (groups = ["my-project", "ml"])
                                                      # creates my-project, registers the project
 smsync key ensure                              # optional: the service widens the key on its own
-smsync clients write --project                 # .mcp.json, .kimi-code/mcp.json, opencode.json
+smsync clients write --project                 # .mcp.json, .kimi-code/mcp.json, opencode.json,
+                                               # .codex/config.toml
 smsync sync --project
-git add smsync.toml .agents .claude .mcp.json .kimi-code/mcp.json opencode.json
+git add smsync.toml .agents .claude .mcp.json .kimi-code/mcp.json opencode.json .codex/config.toml
 ```
+
+Codex reads a project's `.codex/config.toml` only once the project is trusted (Codex asks on the
+first run in it).
 
 Teammates / other machines: clone, then `smsync project add && smsync key ensure`.
 
@@ -160,6 +246,7 @@ hub_url = "https://mcphub.example.com"
 interval = 20
 max_delete = 2
 history = true                      # keep the store in git (needs git)
+agents = ["claude", "kimi", "opencode", "codex"]   # see Supported agents / `smsync agents`
 
 # store = "~/.local/share/smsync/store"
 
@@ -168,7 +255,7 @@ dir = "~/.agents/skills"
 groups = ["common"]                 # new skills go to the first group
 mode = "sync"                       # sync | pull | off
 materialize = "link"                # link (symlinks into the store) | copy
-claude_links = "~/.claude/skills"   # "" disables the symlinks
+# claude_links = "~/.claude/skills" # "" disables Claude Code's links
 include = ["*"]
 exclude = []
 # instructions = "~/notes/agent-instructions.md"   # pushed to the first group's MCP instructions
@@ -186,10 +273,13 @@ skills_dir = ".agents/skills"  # real copies
 mode = "sync"
 claude_links = true            # relative symlinks in .claude/skills
 # instructions = "docs/agent-instructions.md"
-[clients]
+[clients]                      # agents used in this project (see Supported agents)
 claude = true
 kimi = true
 opencode = true
+codex = true
+# cursor = true
+# copilot = true
 ```
 
 Credentials live in `~/.config/smsync/credentials.json` (mode 600). Environment variables
@@ -206,7 +296,8 @@ Credentials live in `~/.config/smsync/credentials.json` (mode 600). Environment 
 | `project init/add/remove/list` | per-project sync |
 | `group list/create` | MCPHub groups |
 | `key ensure`, `env` | group-scoped MCP key for AI clients (kept in scope automatically) |
-| `clients write [--project] [--user] [--clients ...]` | write MCP client configs |
+| `agents` | supported agents, their skill dirs and MCP files |
+| `clients write [--project] [--user] [--clients ...] [--dry-run]` | write MCP client configs |
 | `skill list`, `skill groups NAME --add G --remove G` | inspect / change group membership |
 | `skill install` | install the bundled smsync skill |
 | `history [NAME] [-p] [-n N]`, `restore NAME REV` | version history of the store, roll a skill back |

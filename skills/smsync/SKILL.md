@@ -1,12 +1,12 @@
 ---
 name: smsync
-description: Set up and operate smsync, which syncs agent skills and MCP client configs across machines and projects through a self-hosted MCPHub. Use when the user wants to install smsync, connect a new machine or project to MCPHub, share or sync skills between Claude Code / Kimi Code / OpenCode, give a project its own skills or MCP servers via an MCPHub group, or troubleshoot skill sync. Triggers include "smsync", "MCPHub skills", "sync my skills", "同步 skill", "新电脑接入", "项目接入 MCPHub", "skill 没同步".
+description: Set up and operate smsync, which syncs agent skills and MCP client configs across machines and projects through a self-hosted MCPHub. Use when the user wants to install smsync, connect a new machine or project to MCPHub, share or sync skills between AI agents (Claude Code, Codex, Cursor, Copilot, Gemini CLI, Kimi Code, OpenCode, Qwen Code, Kiro, CodeBuddy, Trae, Qoder and more), give a project its own skills or MCP servers via an MCPHub group, or troubleshoot skill sync. Triggers include "smsync", "MCPHub skills", "sync my skills", "同步 skill", "新电脑接入", "项目接入 MCPHub", "skill 没同步".
 ---
 
 # smsync - skill & MCP sync through MCPHub
 
 smsync projects MCPHub **groups** onto local skill directories and keeps everything in two-way
-sync. It also writes MCP client configs that point Claude Code, Kimi Code and OpenCode at those
+sync. It also writes MCP client configs that point 30+ AI agents (Claude Code, Codex, Cursor, Copilot, ...) at those
 groups.
 
 - **Store**: `~/.local/share/smsync/store/<skill>/` holds one copy of every skill in the groups
@@ -24,8 +24,11 @@ groups.
 - **MCP servers**: whatever servers the groups contain in MCPHub; clients connect to
   `<hub>/mcp/<group>` with a group-scoped key read from `$SMSYNC_MCP_TOKEN`.
 
-Kimi Code and OpenCode read `.agents/skills` directly (and follow symlinks); smsync adds
-symlinks in `.claude/skills` for Claude Code.
+Most agents read `.agents/skills` directly; for the others (Claude Code, Kiro, CodeBuddy, Qoder,
+Trae, ...) smsync symlinks each skill into their own skill dir. `smsync agents` lists every
+supported agent with its skill dir and MCP files. Ask the user which agents they use and put them
+in `agents = [...]` in `~/.config/smsync/config.toml` (and under `[clients]` in a project's
+`smsync.toml`).
 
 ## Rules for the agent
 
@@ -70,7 +73,7 @@ to `~/.local/share/smsync/backups/`.
 ```bash
 smsync key ensure                 # group-scoped key for every configured group -> ~/.config/smsync/env
 echo 'eval "$(smsync env)"' >> ~/.bashrc     # or ~/.zshrc; then open a new shell
-smsync clients write --user       # user-level entries for Kimi Code, OpenCode, Claude Code (via `claude mcp`)
+smsync clients write --user       # user-level entries for the agents in `agents = [...]`
 ```
 
 Services started by systemd (e.g. a web UI for an agent) do not read `~/.bashrc`; add
@@ -85,9 +88,10 @@ smsync project init --group <name> [--group <shared>...]
                                        # writes smsync.toml (groups = [...]); creates the first group
                                        # if needed (shared groups must exist); registers the project
 smsync key ensure                      # optional: the service widens the MCP key by itself
-smsync clients write --project         # .mcp.json, .kimi-code/mcp.json, opencode.json (no secrets inside)
+smsync clients write --project         # project MCP files of the agents under [clients] in smsync.toml
+                                       # (no secrets inside; some agents read them only in trusted projects)
 smsync sync --project --dry-run && smsync sync --project
-git add smsync.toml .agents/skills .claude/skills .mcp.json .kimi-code/mcp.json opencode.json
+git add smsync.toml .agents/skills .claude/skills   # plus the MCP files `clients write` reported
 ```
 
 On another machine that clones the repo: `smsync project add` then `smsync key ensure`.

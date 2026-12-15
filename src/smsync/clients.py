@@ -1,77 +1,125 @@
-"""Write MCP client configs (Claude Code, Kimi Code, OpenCode) that point at an MCPHub group.
+"""Write MCP client configs that point AI agents at an MCPHub group.
 
-No secret is ever written: every client references an environment variable that holds a
-group-scoped MCPHub key (see `smsync key`). Generated project files are safe to commit.
-Only the entry named `server_name` is touched; everything else in the files is preserved.
+Which agents exist, where their files live and what an entry looks like is declared in
+`agents.py`; this module does the editing. No secret is ever written: every entry references an
+environment variable that holds a group-scoped MCPHub key (see `smsync key`), so generated project
+files are safe to commit. Only the entries smsync names are touched; everything else in a file is
+kept, and files smsync cannot edit safely (YAML, TOML arrays, JSONC) get a snippet to paste instead.
 """
 
 from __future__ import annotations
 
+import copy
 import json
-import os
+import re
 import shutil
 import subprocess
 import time
+import tomllib
 from pathlib import Path
 
+from . import agents
 from .util import SmsyncError, atomic_write, data_dir, log
 
-CLIENTS = ("claude", "kimi", "opencode")
+CLIENTS = tuple(agents.MCP_AGENTS)
 
 
 def group_url(hub_url: str, group: str) -> str:
     return f"{hub_url.rstrip('/')}/mcp/{group}"
 
 
-def entry_for(client: str, url: str, env_var: str) -> dict:
-    if client == "claude":
-        return {"type": "http", "url": url, "headers": {"Authorization": f"Bearer ${{{env_var}}}"}}
-    if client == "kimi":
-        return {"url": url, "bearerTokenEnvVar": env_var}
-    if client == "opencode":
-        return {
-            "type": "remote",
-            "url": url,
-            "enabled": True,
-            "headers": {"Authorization": f"Bearer {{env:{env_var}}}"},
-        }
-    raise ValueError(client)
+def _mcp(client: str) -> agents.Mcp:
+    a = agents.get(client)
+    if a.mcp is None:
+        raise SmsyncError(f"{a.name}: smsync does not write MCP config for it ({a.no_mcp})")
+    return a.mcp
+
+
+def entry_for(client: str, url: str, env_var: str, name: str = "smsync") -> dict:
+    return _mcp(client).entry(name, url, env_var)
 
 
 def project_paths(root: Path) -> dict[str, Path]:
-    return {"claude": root / ".mcp.json", "kimi": root / ".kimi-code" / "mcp.json", "opencode": root / "opencode.json"}
+    return {k: root / a.mcp.project for k, a in agents.AGENTS.items() if a.mcp and a.mcp.project}
 
 
 def user_paths() -> dict[str, Path]:
-    kimi_home = Path(os.environ.get("KIMI_CODE_HOME", "~/.kimi-code")).expanduser()
-    oc = Path(os.environ.get("XDG_CONFIG_HOME", "~/.config")).expanduser() / "opencode" / "opencode.json"
-    return {"kimi": kimi_home / "mcp.json", "opencode": oc}
+    return {k: a.mcp.user() for k, a in agents.AGENTS.items() if a.mcp and a.mcp.user}
 
 
-def _container_key(client: str) -> str:
-    return "mcp" if client == "opencode" else "mcpServers"
+# ------------------------------------------------------------------ snippets
+def _yaml_scalar(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    return json.dumps(v, ensure_ascii=False)  # a JSON string is a valid YAML double-quoted scalar
 
 
+def _yaml(obj, indent: int = 0) -> list[str]:
+    pad = "  " * indent
+    out = []
+    for k, v in obj.items():
+        if isinstance(v, dict):
+            out += [f"{pad}{k}:"] + _yaml(v, indent + 1)
+        elif isinstance(v, list):
+            out.append(f"{pad}{k}: [{', '.join(_yaml_scalar(x) for x in v)}]")
+        else:
+            out.append(f"{pad}{k}: {_yaml_scalar(v)}")
+    return out
+
+
+def snippet(client: str, entries: dict[str, dict]) -> str:
+    """Text to paste into the client's file for these {name: entry} servers."""
+    m = _mcp(client)
+    if m.render:
+        return m.render(entries)
+    if m.fmt == "yaml":
+        doc: dict = {}
+        box = doc
+        for k in m.container:
+            box = box.setdefault(k, {})
+        box.update(entries)
+        return "\n".join(_yaml(doc)) + "\n"
+    if m.fmt == "toml-array":
+        return "\n".join(_toml_table(m.container, None, e, array=True) for e in entries.values())
+    if m.fmt == "toml":
+        return "\n".join(_toml_table(m.container, n, e) for n, e in entries.items())
+    doc = {}
+    box = doc
+    for k in m.container:
+        box = box.setdefault(k, {})
+    box.update(entries)
+    return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
+
+
+# ------------------------------------------------------------------ JSON
 def merge_entry(path: Path, client: str, name: str, entry: dict | None, dry: bool = False) -> str:
     """Insert/replace (or remove when entry is None) one server entry. Returns a status word."""
+    m = _mcp(client)
+    if m.fmt == "toml":
+        return merge_toml_entry(path, name, entry, dry, m.container)
+    if m.fmt != "json":
+        raise SmsyncError(
+            f"{path}: smsync does not edit {m.fmt} files; paste this by hand:\n{snippet(client, {name: entry})}"
+        )
     raw = path.read_text(encoding="utf-8") if path.exists() else ""
     if raw.strip():
         try:
             doc = json.loads(raw)
         except ValueError:
-            snippet = json.dumps({_container_key(client): {name: entry}}, indent=2)
             raise SmsyncError(
-                f"{path} is not plain JSON (comments/JSONC?); add this entry by hand:\n{snippet}"
+                f"{path} is not plain JSON (comments/JSONC?); add this entry by hand:\n{snippet(client, {name: entry})}"
             ) from None
     else:
-        doc = {}
+        doc = dict(m.new_doc)
     if not isinstance(doc, dict):
         raise SmsyncError(f"{path}: top level is not a JSON object; fix or remove the file first")
-    if client == "opencode" and not raw.strip():
-        doc["$schema"] = "https://opencode.ai/config.json"
-    box = doc.setdefault(_container_key(client), {})
-    if not isinstance(box, dict):
-        raise SmsyncError(f"{path}: '{_container_key(client)}' is not an object")
+    box = doc
+    for k in m.container:
+        box = box.setdefault(k, {})
+        if not isinstance(box, dict):
+            raise SmsyncError(f"{path}: '{k}' is not an object")
     if entry is None:
         if name not in box:
             return "absent"
@@ -82,8 +130,12 @@ def merge_entry(path: Path, client: str, name: str, entry: dict | None, dry: boo
             return "unchanged"
         status = "updated" if name in box else "added"
         box[name] = entry
-    if dry:
-        return status
+    if not dry:
+        _write_with_backup(path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
+    return status
+
+
+def _write_with_backup(path: Path, text: str) -> None:
     if path.exists():
         bdir = data_dir() / "backups" / f"{time.strftime('%Y%m%d-%H%M%S')}-client-config"
         bdir.mkdir(parents=True, exist_ok=True)
@@ -91,13 +143,152 @@ def merge_entry(path: Path, client: str, name: str, entry: dict | None, dry: boo
         mode = path.stat().st_mode & 0o7777
     else:
         mode = 0o644
-    atomic_write(path, (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode(), mode)
+    atomic_write(path, text.encode(), mode)
+
+
+# ------------------------------------------------------------------ TOML
+_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+_HEADER = re.compile(r"^\s*\[\[?\s*(?P<path>[^\]]*?)\s*\]\]?\s*(#.*)?$")
+
+
+def _toml_key(k: str) -> str:
+    return k if _BARE_KEY.fullmatch(k) else json.dumps(k)
+
+
+def _toml_value(v) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return json.dumps(v)  # a JSON string is a valid TOML basic string
+    if isinstance(v, list):
+        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{ " + ", ".join(f"{_toml_key(k)} = {_toml_value(x)}" for k, x in v.items()) + " }"
+    raise ValueError(f"unsupported TOML value: {v!r}")
+
+
+def _toml_table(container: tuple[str, ...], name: str | None, entry: dict, array: bool = False) -> str:
+    path = ".".join(_toml_key(k) for k in (*container, *([name] if name else [])))
+    lines = [f"[[{path}]]" if array else f"[{path}]"]
+    sub = []
+    for k, v in entry.items():
+        if array and isinstance(v, dict):  # [[a]] + [a.auth] reads better than an inline table
+            sub += ["", f"[{path}.{_toml_key(k)}]"] + [f"{_toml_key(x)} = {_toml_value(y)}" for x, y in v.items()]
+        else:
+            lines.append(f"{_toml_key(k)} = {_toml_value(v)}")
+    return "\n".join(lines + sub) + "\n"
+
+
+def _header_path(line: str) -> list[str] | None:
+    """Dotted key path of a table header line, or None when the line is not a header."""
+    m = _HEADER.match(line)
+    if not m:
+        return None
+    try:
+        doc = tomllib.loads(f"{m.group('path')} = 0")
+    except tomllib.TOMLDecodeError:
+        return None
+    out = []
+    while isinstance(doc, dict) and len(doc) == 1:
+        k, doc = next(iter(doc.items()))
+        out.append(k)
+    return out
+
+
+def _dig(doc: dict, keys: tuple[str, ...]):
+    for k in keys:
+        if not isinstance(doc, dict):
+            return None
+        doc = doc.get(k, {})
+    return doc
+
+
+def merge_toml_entry(
+    path: Path, name: str, entry: dict | None, dry: bool = False, container: tuple[str, ...] = ("mcp_servers",)
+) -> str:
+    """Insert/replace/remove the `[<container>.<name>]` table, leaving the rest of the file as written.
+
+    Only that table (and its sub-tables) is rewritten; comments and formatting elsewhere survive.
+    The result is re-parsed and must equal the expected document, otherwise nothing is written.
+    """
+    raw = path.read_text(encoding="utf-8") if path.exists() else ""
+    where = ".".join((*container, name))
+    manual = _toml_table(container, name, entry) if entry is not None else f"(remove [{where}])"
+    try:
+        doc = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError as e:
+        raise SmsyncError(f"{path}: invalid TOML ({e}); add this by hand:\n{manual}") from None
+    servers = _dig(doc, container)
+    if not isinstance(servers, dict):
+        raise SmsyncError(f"{path}: '{'.'.join(container)}' is not a table")
+    if entry is None and name not in servers:
+        return "absent"
+    if entry is not None and servers.get(name) == entry:
+        return "unchanged"
+    status = "removed" if entry is None else ("updated" if name in servers else "added")
+
+    ours_path = [*container, name]
+    out: list[str] = []
+    ours = placed = False
+    for line in raw.splitlines(keepends=True):
+        hp = _header_path(line)
+        if hp is not None:
+            ours = hp[: len(ours_path)] == ours_path
+            if ours and not placed:
+                placed = True
+                if entry is not None:
+                    out.append(_toml_table(container, name, entry) + "\n")
+        if not ours:
+            out.append(line)
+    text = "".join(out)
+    if text.strip():
+        text = text.rstrip("\n") + "\n"
+    if entry is not None and not placed:
+        text += ("\n" if text.strip() else "") + _toml_table(container, name, entry)
+
+    def prune(d: dict) -> dict:  # tables left empty by a removal are not worth comparing
+        return {k: (prune(v) if isinstance(v, dict) else v) for k, v in d.items() if v != {}}
+
+    expected = copy.deepcopy(doc)
+    box = expected
+    for k in container:
+        box = box.setdefault(k, {})
+    if entry is None:
+        box.pop(name, None)
+    else:
+        box[name] = entry
+    try:
+        got = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        got = None
+    if got is None or prune(got) != prune(expected):
+        raise SmsyncError(f"{path}: could not edit [{where}] safely; change it by hand:\n{manual}")
+    if not dry:
+        _write_with_backup(path, text)
     return status
 
 
+# ------------------------------------------------------------------ writers
 def server_entries(name: str, groups: list[str]) -> list[tuple[str, str]]:
     """(entry name, group) pairs: the first group gets `name`, the others `name-<group>`."""
     return [(name if i == 0 else f"{name}-{g}", g) for i, g in enumerate(groups)]
+
+
+def _write(client: str, path: Path, name: str, hub_url: str, groups: list[str], env_var: str, dry: bool) -> str:
+    """All of one client's entries into one file; returns the combined status."""
+    m = _mcp(client)
+    entries = {n: m.entry(n, group_url(hub_url, g), env_var) for n, g in server_entries(name, groups)}
+    if m.fmt not in ("json", "toml"):
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        urls = [e.get("url") or e.get("uri") for e in entries.values()]
+        if text and all(u in text for u in urls):
+            return "present"  # good enough for a file smsync only ever suggests edits to
+        log(f"{agents.get(client).name}: add this to {path} by hand:\n{snippet(client, entries)}")
+        return "manual"
+    sts = [merge_entry(path, client, n, e, dry) for n, e in entries.items()]
+    return sts[0] if len(set(sts)) == 1 else ",".join(sts)
 
 
 def write_project(
@@ -106,11 +297,8 @@ def write_project(
     groups = [groups] if isinstance(groups, str) else groups
     out = []
     for client, path in project_paths(root).items():
-        if not enabled.get(client):
-            continue
-        for entry_name, g in server_entries(name, groups):
-            entry = entry_for(client, group_url(hub_url, g), env_var)
-            out.append((client, path, merge_entry(path, client, entry_name, entry, dry)))
+        if enabled.get(client):
+            out.append((client, path, _write(client, path, name, hub_url, groups, env_var, dry)))
     return out
 
 
@@ -119,14 +307,15 @@ def write_user(
 ) -> list[tuple[str, str, str]]:
     groups = [groups] if isinstance(groups, str) else groups
     out = []
-    paths = user_paths()
     for client in clients:
-        for entry_name, g in server_entries(name, groups):
-            entry = entry_for(client, group_url(hub_url, g), env_var)
-            if client in paths:
-                out.append((client, str(paths[client]), merge_entry(paths[client], client, entry_name, entry, dry)))
-            elif client == "claude":
+        m = _mcp(client)
+        if m.user_cli:
+            for entry_name, g in server_entries(name, groups):
+                entry = m.entry(entry_name, group_url(hub_url, g), env_var)
                 out.append((client, f"claude mcp {entry_name} (user scope)", _claude_user(entry_name, entry, dry)))
+        elif m.user:
+            path = m.user()
+            out.append((client, str(path), _write(client, path, name, hub_url, groups, env_var, dry)))
     return out
 
 

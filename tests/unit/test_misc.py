@@ -77,6 +77,125 @@ class ClientTests(Tmp):
         self.assertEqual(d["smsync"]["url"], "https://h/mcp/proj")
         self.assertEqual(d["smsync-ml"]["url"], "https://h/mcp/ml")
 
+    def test_codex_project_toml(self):
+        import tomllib
+
+        res = clients.write_project(self.root, {"codex": True}, "https://h", ["proj", "ml"], "V", "smsync")
+        self.assertEqual([r[2] for r in res], ["added"])
+        d = tomllib.loads((self.root / ".codex" / "config.toml").read_text())["mcp_servers"]
+        self.assertEqual(d["smsync"], {"url": "https://h/mcp/proj", "bearer_token_env_var": "V"})
+        self.assertEqual(d["smsync-ml"]["url"], "https://h/mcp/ml")
+        res = clients.write_project(self.root, {"codex": True}, "https://h", ["proj", "ml"], "V", "smsync")
+        self.assertEqual([r[2] for r in res], ["unchanged"])
+
+    def test_codex_toml_edit_keeps_rest_of_file(self):
+        import tomllib
+
+        p = self.root / "config.toml"
+        original = (
+            '# my codex config\nmodel = "gpt-5"\n\n'
+            '[mcp_servers.smsync]\nurl = "https://old/mcp/g"\nbearer_token_env_var = "V"\n\n'
+            '[mcp_servers.smsync.env]\nX = "1"\n\n'
+            '[mcp_servers.github]\ncommand = "npx"  # keep me\n\n'
+            '[projects."/a b"]\ntrust_level = "trusted"\n'
+        )
+        p.write_text(original)
+        os.chmod(p, 0o600)
+        new = {"url": "https://new/mcp/g", "bearer_token_env_var": "V"}
+        self.assertEqual(clients.merge_entry(p, "codex", "smsync", new), "updated")
+        text = p.read_text()
+        d = tomllib.loads(text)
+        self.assertEqual(d["mcp_servers"]["smsync"], new)
+        self.assertEqual(d["mcp_servers"]["github"], {"command": "npx"})
+        self.assertEqual(d["projects"]["/a b"]["trust_level"], "trusted")
+        self.assertIn("# my codex config", text)
+        self.assertIn("# keep me", text)
+        self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(clients.merge_entry(p, "codex", "smsync", new), "unchanged")
+        self.assertEqual(clients.merge_entry(p, "codex", "smsync", None), "removed")
+        self.assertNotIn("smsync", tomllib.loads(p.read_text())["mcp_servers"])
+        self.assertEqual(clients.merge_entry(p, "codex", "smsync", None), "absent")
+
+    def test_codex_refuses_what_it_cannot_edit_safely(self):
+        p = self.root / "config.toml"
+        p.write_text('mcp_servers = { smsync = { url = "u" } }\n')  # inline table: no header to replace
+        with self.assertRaises(SmsyncError):
+            clients.merge_entry(p, "codex", "smsync", {"url": "v", "bearer_token_env_var": "V"})
+        self.assertEqual(p.read_text(), 'mcp_servers = { smsync = { url = "u" } }\n')
+        p.write_text("not = [valid\n")
+        with self.assertRaises(SmsyncError):
+            clients.merge_entry(p, "codex", "smsync", {"url": "v", "bearer_token_env_var": "V"})
+
+    def test_codex_user_path_follows_codex_home(self):
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.root / "ch")}):
+            self.assertEqual(clients.user_paths()["codex"], self.root / "ch" / "config.toml")
+
+    def test_every_agent_entry_references_the_env_var_only(self):
+        from smsync import agents
+
+        for key, ag in agents.AGENTS.items():
+            if not ag.mcp:
+                self.assertTrue(ag.no_mcp, key)
+                continue
+            e = ag.mcp.entry("smsync", "https://h/mcp/g", "MY_VAR")
+            text = json.dumps(e)
+            self.assertIn("MY_VAR", text, key)
+            self.assertIn("https://h/mcp/g", text, key)
+            snippet = clients.snippet(key, {"smsync": e})
+            self.assertIn("MY_VAR", snippet, key)
+
+    def test_json_agents_with_nested_or_dotted_containers(self):
+        clients.write_project(self.root, {"pi": True, "amp": True, "droid": True}, "https://h", "g", "V", "smsync")
+        pi = json.loads((self.root / ".pi" / "mcp.json").read_text())["mcpServers"]["smsync"]
+        self.assertEqual(pi, {"url": "https://h/mcp/g", "headers": {"Authorization": "Bearer ${V}"}})
+        amp = json.loads((self.root / ".amp" / "settings.json").read_text())
+        self.assertIn("smsync", amp["amp.mcpServers"])  # a flat dotted key, not nested objects
+        droid = json.loads((self.root / ".factory" / "mcp.json").read_text())["mcpServers"]["smsync"]
+        self.assertEqual(droid["type"], "http")
+
+    def test_grok_toml_inline_headers(self):
+        import tomllib
+
+        clients.write_project(self.root, {"grok": True}, "https://h", "g", "V", "smsync")
+        text = (self.root / ".grok" / "config.toml").read_text()
+        d = tomllib.loads(text)["mcp_servers"]["smsync"]
+        self.assertEqual(d["headers"], {"Authorization": "Bearer ${V}"})
+        res = clients.write_project(self.root, {"grok": True}, "https://h", "g", "V", "smsync")
+        self.assertEqual(res[0][2], "unchanged")
+
+    def test_yaml_agents_get_a_snippet_and_files_stay_untouched(self):
+        home = self.root / "hermes"
+        home.mkdir()
+        (home / "config.yaml").write_text("model: x\n")
+        out = StringIO()
+        with (
+            mock.patch.dict(os.environ, {"HERMES_HOME": str(home)}),
+            redirect_stdout(out),
+            mock.patch("sys.stderr", out),
+        ):
+            res = clients.write_user(["hermes"], "https://h", ["g", "ml"], "V", "smsync")
+        self.assertEqual(res[0][2], "manual")
+        self.assertEqual((home / "config.yaml").read_text(), "model: x\n")
+        self.assertIn('Authorization: "Bearer ${V}"', out.getvalue())
+        self.assertIn("smsync-ml:", out.getvalue())
+        (home / "config.yaml").write_text(
+            "mcp_servers:\n  smsync:\n    url: https://h/mcp/g\n  x:\n    url: https://h/mcp/ml\n"
+        )
+        with mock.patch.dict(os.environ, {"HERMES_HOME": str(home)}):
+            self.assertEqual(clients.write_user(["hermes"], "https://h", ["g", "ml"], "V", "smsync")[0][2], "present")
+
+    def test_vibe_snippet_is_an_array_of_tables(self):
+        import tomllib
+
+        e = clients.entry_for("vibe", "https://h/mcp/g", "V", "smsync")
+        d = tomllib.loads(clients.snippet("vibe", {"smsync": e}))
+        self.assertEqual(d["mcp_servers"][0]["auth"]["api_key_env"], "V")
+        self.assertEqual(d["mcp_servers"][0]["name"], "smsync")
+
+    def test_agents_without_env_support_are_refused(self):
+        with self.assertRaises(SmsyncError):
+            clients.entry_for("openhands", "u", "V")
+
     def test_dry_run_does_not_write(self):
         clients.write_project(self.root, {"claude": True}, "https://h", "g", "V", "smsync", dry=True)
         self.assertFalse((self.root / ".mcp.json").exists())
@@ -92,6 +211,26 @@ class ConfigTests(Tmp):
         self.assertEqual(v.materialize, "link")
         self.assertEqual(v.dir, Path("~/.agents/skills").expanduser())
         self.assertEqual(v.key, "global")
+
+    def test_agents_list_drives_skill_links(self):
+        p = write_user_config("https://hub.example/", "common")
+        p.write_text(
+            p.read_text().replace('agents = ["claude", "kimi", "opencode", "codex"]', 'agents = ["pi", "hermes"]')
+        )
+        with mock.patch.dict(os.environ, {"HERMES_HOME": str(self.root / "h")}):
+            v = load_user_config(p).global_view()
+        self.assertEqual(v.links, [self.root / "h" / "skills"])
+        p.write_text(p.read_text().replace('agents = ["pi", "hermes"]', 'agents = ["nope"]'))
+        with self.assertRaises(SmsyncError):
+            load_user_config(p)
+
+    def test_old_config_without_agents_keeps_claude_links(self):
+        p = self.root / "old.toml"
+        p.write_text('hub_url = "https://h"\n[global]\ngroups = ["common"]\nclaude_links = "~/cl"\n')
+        v = load_user_config(p).global_view()
+        self.assertEqual(v.links, [Path("~/cl").expanduser()])
+        p.write_text('hub_url = "https://h"\n[global]\ngroups = ["common"]\nclaude_links = ""\n')
+        self.assertEqual(load_user_config(p).global_view().links, [])
 
     def test_legacy_single_group_key(self):
         p = self.root / "c.toml"
@@ -110,10 +249,10 @@ class ConfigTests(Tmp):
         self.assertEqual(t.groups, ["proj", "ml"])
         self.assertEqual(t.materialize, "copy")
         self.assertEqual(t.dir, self.root.resolve() / ".agents" / "skills")
-        self.assertEqual(t.claude_links, self.root.resolve() / ".claude" / "skills")
-        self.assertTrue(t.claude_links_relative)
+        self.assertEqual(t.links, [self.root.resolve() / ".claude" / "skills"])
+        self.assertTrue(t.links_relative)
         self.assertTrue(t.key.startswith("project-"))
-        self.assertEqual(pc.clients, {"claude": True, "kimi": True, "opencode": True})
+        self.assertEqual(pc.clients, {"claude": True, "kimi": True, "opencode": True, "codex": True})
 
     def test_project_rejects_escaping_skills_dir(self):
         (self.root / "smsync.toml").write_text('group = "g"\nskills_dir = "../outside"\n')

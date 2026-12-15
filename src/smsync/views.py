@@ -385,7 +385,7 @@ class ViewSync:
                 skills.pop(name)
             done.append(Action("remove", name, self.label))
         self.save()
-        self.link_claude()
+        self.link_agents()
         return done
 
     # ------------------------------------------------------------------ extras
@@ -414,30 +414,31 @@ class ViewSync:
             self.state["instructions_sha"] = sha
             self.save()
 
-    def link_claude(self) -> None:
-        cdir = self.v.claude_links
-        if not cdir or self.dry:
+    def link_agents(self) -> None:
+        """Symlink every skill of the view into the skill dirs of agents that do not read it directly."""
+        if self.dry:
             return
         names = [n for n in self.local.names() if self.wanted(n)]
-        if names:
-            cdir.mkdir(parents=True, exist_ok=True)
-        elif not cdir.is_dir():
-            return
-        for name in names:
-            link, src = cdir / name, self.local.path(name)
-            if link.is_symlink() and not link.exists():
-                link.unlink()
-            if not os.path.lexists(link):
-                target = os.path.relpath(src, cdir) if self.v.claude_links_relative else str(src)
-                os.symlink(target, link)
-                self._log("CLAUDE LINK", link.name)
         roots = {str(self.local.root) + os.sep}
         if self.local.root.exists():
             roots.add(str(self.local.root.resolve()) + os.sep)
-        for entry in os.listdir(cdir):
-            p = cdir / entry
-            if p.is_symlink() and not p.exists():
-                dest = os.path.normpath(os.path.join(cdir, os.readlink(p)))
-                if any(dest.startswith(r) for r in roots):
-                    p.unlink()
-                    self._log("CLAUDE UNLINK dangling", p.name)
+        for cdir in self.v.links:
+            if names:
+                cdir.mkdir(parents=True, exist_ok=True)
+            elif not cdir.is_dir():
+                continue
+            for name in names:
+                link, src = cdir / name, self.local.path(name)
+                if link.is_symlink() and not link.exists():
+                    link.unlink()
+                if not os.path.lexists(link):
+                    target = os.path.relpath(src, cdir) if self.v.links_relative else str(src)
+                    os.symlink(target, link)
+                    self._log("LINK", f"{cdir}/{link.name}")
+            for entry in os.listdir(cdir):
+                p = cdir / entry
+                if p.is_symlink() and not p.exists():
+                    dest = os.path.normpath(os.path.join(cdir, os.readlink(p)))
+                    if any(dest.startswith(r) for r in roots):
+                        p.unlink()
+                        self._log("UNLINK dangling", f"{cdir}/{p.name}")

@@ -12,7 +12,7 @@ import time
 from importlib import resources
 from pathlib import Path
 
-from . import __version__, clients, service
+from . import __version__, agents, clients, service
 from .config import (
     PROJECT_FILE,
     View,
@@ -368,30 +368,92 @@ def cmd_env(a) -> int:
 
 
 # ------------------------------------------------------------------ clients
+def _chosen_clients(a) -> list[str] | None:
+    if not a.clients:
+        return None
+    out = [c.strip() for c in a.clients.split(",") if c.strip()]
+    for c in out:
+        agents.get(c)  # unknown names fail here
+    return out
+
+
+def _skip_no_mcp(keys: list[str]) -> list[str]:
+    out = []
+    for k in keys:
+        ag = agents.get(k)
+        if ag.mcp:
+            out.append(k)
+        else:
+            log(f"{k:9} skipped    {ag.name}: {ag.no_mcp}")
+    return out
+
+
 def cmd_clients_write(a) -> int:
     cfg = load_user_config()
     if not load_credentials_file().get("mcp_token"):
         warn(f"no MCP key yet; configs will reference ${cfg.mcp_env_var}, create it with `smsync key ensure`")
+    chosen = _chosen_clients(a)
+    results: list[tuple[str, str, str]] = []
     if a.user:
         gv = cfg.global_view()
         if not gv:
             raise SmsyncError("[global] groups are not configured")
-        chosen = a.clients.split(",") if a.clients else list(clients.CLIENTS)
-        for client, where, st in clients.write_user(
-            chosen, cfg.hub_url, gv.groups, cfg.mcp_env_var, cfg.mcp_server_name, a.dry_run
-        ):
-            log(f"{client:9} {st:10} {where}")
+        keys = [
+            k for k in _skip_no_mcp(chosen or cfg.agents) if agents.AGENTS[k].mcp.user or agents.AGENTS[k].mcp.user_cli
+        ]
+        results = clients.write_user(keys, cfg.hub_url, gv.groups, cfg.mcp_env_var, cfg.mcp_server_name, a.dry_run)
     else:
         root = _resolve_project(a.project)
         pc = load_project(root)
-        enabled = dict(pc.clients)
-        if a.clients:
-            enabled = {c: c in a.clients.split(",") for c in clients.CLIENTS}
-        for client, path, st in clients.write_project(
-            root, enabled, cfg.hub_url, pc.groups, cfg.mcp_env_var, cfg.mcp_server_name, a.dry_run
-        ):
-            log(f"{client:9} {st:10} {path}")
+        enabled = {c: True for c in _skip_no_mcp(chosen)} if chosen else dict(pc.clients)
+        for c, on in enabled.items():
+            ag = agents.get(c)
+            if on and ag.mcp and not ag.mcp.project:
+                log(f"{c:9} skipped    {ag.name} has no project MCP file; use `smsync clients write --user`")
+        results = [
+            (c, str(p), st)
+            for c, p, st in clients.write_project(
+                root, enabled, cfg.hub_url, pc.groups, cfg.mcp_env_var, cfg.mcp_server_name, a.dry_run
+            )
+        ]
+    for client, where, st in results:
+        log(f"{client:9} {st:10} {where}")
+        note = agents.AGENTS[client].mcp.note
+        if note and st not in ("unchanged", "present"):
+            log(f"{'':9} {'':10} note: {note}")
     log(f"clients read the key from ${cfg.mcp_env_var}; make sure it is exported (smsync env)")
+    return 0
+
+
+def cmd_agents(a) -> int:
+    """Table of known agents: where they read skills, where smsync puts their MCP entries."""
+    try:
+        mine = set(load_user_config().agents)
+    except SmsyncError:
+        mine = set(agents.DEFAULT_AGENTS)
+    home = str(Path.home())
+
+    def short(p) -> str:
+        s = str(p)
+        return "~" + s[len(home) :] if s.startswith(home) else s
+
+    for k, ag in agents.AGENTS.items():
+        mark = "*" if k in mine else " "
+        skills = f"links -> {short(ag.user_skills())}" if ag.user_skills else "reads ~/.agents/skills"
+        if ag.mcp:
+            m = ag.mcp
+            user = "claude mcp (CLI)" if m.user_cli else (short(m.user()) if m.user else "-")
+            how = "" if m.fmt in ("json", "toml") else "  [snippet to paste]"
+            mcp = f"{user} | {m.project or '-'}{how}"
+        else:
+            mcp = f"not written: {ag.no_mcp}"
+        print(f"{mark} {k:10} {ag.name}")
+        print(f"  {'':10} skills: {skills}")
+        print(f"  {'':10} mcp:    {mcp}")
+        for note in (ag.skills_note, ag.mcp.note if ag.mcp else ""):
+            if note:
+                print(f"  {'':10} note:   {note}")
+    print("\n* = in `agents` of your config. Project files: list them under [clients] in smsync.toml.")
     return 0
 
 
@@ -625,11 +687,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("env", help="print `export VAR=token` for the MCP key (eval it in your shell)")
     p.set_defaults(fn=cmd_env)
 
+    p = sub.add_parser("agents", help="supported AI agents: skill dirs and MCP config files")
+    p.set_defaults(fn=cmd_agents)
+
     cp = sub.add_parser("clients", help="AI client MCP configs").add_subparsers(dest="sub", required=True)
-    p = cp.add_parser("write", help="write/merge the hub entry into Claude Code, Kimi Code and OpenCode configs")
+    p = cp.add_parser("write", help="write/merge the hub entries into the AI agents' MCP configs")
     p.add_argument("--project", nargs="?", const=".", help="project root (default: current dir)")
     p.add_argument("--user", action="store_true", help="write user-level configs for the [global] groups")
-    p.add_argument("--clients", help="comma list: claude,kimi,opencode")
+    p.add_argument("--clients", help="comma list of agents (default: `agents` / [clients]; see `smsync agents`)")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=cmd_clients_write)
 

@@ -39,7 +39,7 @@ class Machine:
         self.links = root / "claude"
         self.exclude_files = list(DEFAULT_EXCLUDE_FILES)
         self.views = [
-            View(label="global", dir=self.dir, groups=list(groups), materialize=materialize, claude_links=self.links)
+            View(label="global", dir=self.dir, groups=list(groups), materialize=materialize, links=[self.links])
         ]
         self.syncer = None
         self.max_delete = 2
@@ -57,8 +57,8 @@ class Machine:
             groups=list(groups),
             mode=mode,
             materialize="copy",
-            claude_links=root / ".claude" / "skills",
-            claude_links_relative=True,
+            links=[root / ".claude" / "skills"],
+            links_relative=True,
             project_root=root,
         )
         self.views.append(v)
@@ -356,6 +356,19 @@ class PersonalViewTests(Base):
         self.a.sync()
         self.assertFalse(os.path.lexists(link))
 
+    def test_links_into_several_agent_dirs(self):
+        other = self.root / "kiro-skills"
+        self.a.personal.links.append(other)
+        self.a.write("alpha")
+        self.a.sync()
+        self.assertEqual(os.readlink(other / "alpha"), str(self.a.dir / "alpha"))
+        self.assertTrue((self.a.links / "alpha").is_symlink())
+        (other / "mine").mkdir()  # the agent's own skills are left alone
+        os.unlink(self.a.dir / "alpha")
+        self.a.sync()
+        self.assertFalse(os.path.lexists(other / "alpha"))
+        self.assertTrue((other / "mine").is_dir())
+
     def test_existing_real_dir_in_claude_links_is_untouched(self):
         (self.a.links / "alpha").mkdir(parents=True)
         self.a.write("alpha")
@@ -383,9 +396,7 @@ class ProjectViewTests(Base):
         self.assertIn(("upload-new", "deploy"), self.a.sync())
         self.assertEqual(self.hub.by_name("deploy")["groupIds"], [self.proj["id"]])
         self.assertFalse((p.dir / "deploy").is_symlink())
-        self.assertEqual(
-            os.readlink(p.claude_links / "deploy"), os.path.join("..", "..", ".agents", "skills", "deploy")
-        )
+        self.assertEqual(os.readlink(p.links[0] / "deploy"), os.path.join("..", "..", ".agents", "skills", "deploy"))
         self.assertFalse(os.path.lexists(self.a.dir / "deploy"))  # not in the personal view
 
     def test_shared_group_skill_appears_in_several_projects(self):

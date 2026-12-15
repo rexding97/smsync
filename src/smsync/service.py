@@ -29,7 +29,17 @@ def launchd_plist_path() -> Path:
 
 
 def _env_passthrough() -> dict[str, str]:
-    keep = ("SMSYNC_CONFIG_DIR", "SMSYNC_DATA_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "KIMI_CODE_HOME")
+    keep = (
+        "SMSYNC_CONFIG_DIR",
+        "SMSYNC_DATA_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "KIMI_CODE_HOME",
+        "CODEX_HOME",
+        # agent homes that move skill dirs smsync links into
+        "CLAUDE_CONFIG_DIR",
+        "HERMES_HOME",
+    )
     return {k: os.environ[k] for k in keep if os.environ.get(k)}
 
 

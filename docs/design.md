@@ -5,7 +5,7 @@
 1. One source of truth for skills and MCP servers across machines: an MCPHub instance.
 2. Projects get their own skills and MCP servers without leaking secrets into git.
 3. Never lose user work: every destructive step is backed up and rate-limited.
-4. Work with the clients people already use (Claude Code, Kimi Code, OpenCode) through their
+4. Work with the clients people already use (30+ agents, declared in `agents.py`) through their
    native directories and config files.
 5. Zero runtime dependencies; easy for an AI agent to install and operate.
 
@@ -39,8 +39,23 @@ A cycle (`sync.py`):
 3. views are materialized from the store (links/copies created, updated, removed).
 
 Clients verified (2026-12): Claude Code reads `~/.claude/skills` (smsync links each view's skills
-there; project views use relative links in `.claude/skills`); OpenCode and Kimi Code read
+there; project views use relative links in `.claude/skills`); OpenCode, Kimi Code and Codex read
 `~/.agents/skills` and `<project>/.agents/skills` and follow symlinked skill directories.
+Codex keeps MCP servers in TOML (`$CODEX_HOME/config.toml`, project `.codex/config.toml` read only
+for trusted projects); smsync rewrites only its own `[mcp_servers.<name>]` tables, keeps the rest
+of the file verbatim, and re-parses the result before writing (no TOML writer dependency).
+
+Agents are data (`src/smsync/agents.py`): per agent, its own skill dir if it does not read
+`.agents/skills` (smsync symlinks skills there), and an MCP spec (format, container key path,
+user/project file, entry factory taking the env var name). Rules:
+
+- An entry may reference the key only through an environment variable, in the agent's own
+  syntax. Agents that cannot do that get no MCP spec; smsync never writes a key.
+- smsync edits JSON and TOML (table) files and leaves everything except its own entries alone;
+  JSONC with comments is refused with a snippet. YAML and TOML arrays of tables are never
+  rewritten: smsync prints a snippet, and reports "present" once the URLs show up in the file.
+- Agents that read only the first existing of several files (CodeBuddy, MiMo, Kilo) are written
+  to that file, so an existing config is never shadowed by a new one.
 
 ## Three-way merge
 

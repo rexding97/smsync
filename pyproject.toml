@@ -11,7 +11,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{ name = "RexDing" }]
-keywords = ["mcp", "mcphub", "agent-skills", "claude-code", "kimi", "opencode", "sync"]
+keywords = ["mcp", "mcphub", "agent-skills", "claude-code", "kimi", "opencode", "codex", "cursor", "copilot", "gemini", "qwen", "sync"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",

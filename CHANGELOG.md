@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0 - 2026-12-15
+
+- 30+ agents: agents are now declared in one registry (`smsync agents` lists them). New: Cursor /
+  Grok Build, Grok Build terminal UI, GitHub Copilot, Gemini CLI, Devin Desktop / Windsurf,
+  Cline, Kilo Code, Augment (Auggie), Kiro, Qwen Code, CodeBuddy Code, MiMo Code, Pi, Factory
+  Droid, Amp, Crush, Warp, Hermes, Goose, Mistral Vibe, DeepSeek Harness; skill links for Qoder,
+  Qoder CN, TRAE, ZCode and Antigravity. See "Supported agents" in the README.
+- New top-level `agents = [...]` in the user config: which agents you use. smsync symlinks skills
+  into the own skill dir of those that do not read `~/.agents/skills` (generalizing
+  `claude_links`, which keeps working) and `clients write --user` writes their MCP entries.
+  Projects choose agents under `[clients]` in `smsync.toml`.
+- Agents whose config smsync does not rewrite (YAML, TOML arrays) get a snippet to paste; agents
+  whose MCP config cannot read the key from an environment variable get no MCP entry.
+- Codex support: `smsync clients write` now also writes `[mcp_servers.<name>]` entries
+  (`url` + `bearer_token_env_var`, no secret) into `$CODEX_HOME/config.toml` (`--user`) and the
+  project's `.codex/config.toml` (Codex reads it once the project is trusted). Only smsync's own
+  tables are rewritten; comments and the rest of the file are kept. Skills need no change: Codex
+  reads `~/.agents/skills` and `<project>/.agents/skills` like Kimi Code and OpenCode.
+- README: smsync is a stopgap until agents support MCP-level skills properly; it will stop
+  receiving updates then.
+
 ## 0.2.2 - 2026-12-15
 
 - Version history: the store is now a local git repository (`history = true`, the default; needs

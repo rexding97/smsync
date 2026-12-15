@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import agents as agent_registry
 from .hub import Credentials
 from .util import SmsyncError, check_private, config_dir, data_dir, expand, read_json, write_json
 
@@ -27,12 +28,17 @@ max_delete = 2             # max deletions per cycle (safety net)
 # store = "~/.local/share/smsync/store"   # the local skill store (one copy of every skill)
 history = true             # keep the store in git: `smsync history`, `smsync restore`
 
+# AI agents you use on this machine (`smsync agents` lists them all). Most read ~/.agents/skills
+# directly; smsync symlinks skills into the own skill dir of those that do not (claude, hermes),
+# and `smsync clients write --user` writes MCP entries for these by default.
+agents = ["claude", "kimi", "opencode", "codex"]
+
 [global]                            # your personal view of the store
-dir = "~/.agents/skills"            # Kimi Code / OpenCode read this directly
+dir = "~/.agents/skills"            # read directly by most agents
 groups = ["{group}"]                # MCPHub groups shown here; new skills go to the first one
 mode = "sync"                       # sync | pull | off
 materialize = "link"                # link: symlinks into the store | copy: real files
-claude_links = "~/.claude/skills"   # symlink each skill here for Claude Code; "" to disable
+# claude_links = "~/.claude/skills" # where Claude Code's links go; "" to disable
 include = ["*"]
 exclude = []
 
@@ -45,17 +51,22 @@ PROJECT_TEMPLATE = """\
 # smsync project file - commit this to git. Docs: https://github.com/rexding97/smsync
 groups = ["{group}"]         # MCPHub groups for this project; the first one owns new skills,
                              # MCP servers and instructions; add shared groups after it
-skills_dir = ".agents/skills"  # real copies, committed; Kimi Code & OpenCode read it directly
+skills_dir = ".agents/skills"  # real copies, committed; read directly by most agents
 mode = "sync"                # sync | pull | off
 claude_links = true          # relative symlinks in .claude/skills for Claude Code
 # instructions = "docs/agent-instructions.md"   # pushed to the first group's MCP instructions
 # include = ["*"]
 # exclude = []
 
-[clients]                    # project-level MCP configs written by `smsync clients write`
-claude = true                # .mcp.json
+[clients]                    # agents used in this project: `smsync clients write` writes their
+                             # project MCP config (`smsync agents` lists all of them)
+claude = true                # .mcp.json (+ .claude/skills links)
 kimi = true                  # .kimi-code/mcp.json
 opencode = true              # opencode.json
+codex = true                 # .codex/config.toml (Codex reads it in trusted projects)
+# pi = true                  # .pi/mcp.json
+# grok = true                # .grok/config.toml
+# droid = true               # .factory/mcp.json
 """
 
 
@@ -68,8 +79,8 @@ class View:
     groups: list[str]  # first = primary: new skills are published there
     mode: str = "sync"
     materialize: str = "link"
-    claude_links: Path | None = None
-    claude_links_relative: bool = False
+    links: list[Path] = field(default_factory=list)  # agent skill dirs that get a symlink per skill
+    links_relative: bool = False
     include: list[str] = field(default_factory=lambda: ["*"])
     exclude: list[str] = field(default_factory=list)
     instructions_file: Path | None = None
@@ -128,6 +139,7 @@ class UserConfig:
     exclude_files: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE_FILES))
     global_: dict = field(default_factory=dict)
     mcp: dict = field(default_factory=dict)
+    agents: list[str] = field(default_factory=lambda: list(agent_registry.DEFAULT_AGENTS))
 
     @property
     def mcp_env_var(self) -> str:
@@ -151,14 +163,24 @@ class UserConfig:
         mat = str(g.get("materialize") or "link")
         if mat not in MATERIALIZE:
             raise SmsyncError(f"{where}: materialize must be one of {MATERIALIZE}")
-        links = g.get("claude_links", "~/.claude/skills")
+        links = []
+        for key in self.agents:
+            a = agent_registry.get(key)
+            if not a.user_skills:
+                continue
+            d = a.user_skills()
+            if key == "claude" and "claude_links" in g:  # older configs name the dir (or disable it)
+                if not g["claude_links"]:
+                    continue
+                d = expand(g["claude_links"])
+            links.append(d)
         return View(
             label="global",
             dir=expand(g.get("dir") or "~/.agents/skills"),
             groups=groups,
             mode=mode,
             materialize="copy" if mode == "pull" else mat,
-            claude_links=expand(links) if links else None,
+            links=links,
             include=list(g.get("include") or ["*"]),
             exclude=list(g.get("exclude") or []),
             instructions_file=expand(g["instructions"]) if g.get("instructions") else None,
@@ -183,7 +205,16 @@ def load_user_config(path: Path | None = None) -> UserConfig:
         exclude_files=list(d.get("exclude_files") or DEFAULT_EXCLUDE_FILES),
         global_=dict(d.get("global") or {}),
         mcp=dict(d.get("mcp") or {}),
+        agents=_agents(d.get("agents", agent_registry.DEFAULT_AGENTS), str(path)),
     )
+
+
+def _agents(v, where: str) -> list[str]:
+    v = [v] if isinstance(v, str) else list(v or [])
+    unknown = [a for a in v if a not in agent_registry.AGENTS]
+    if unknown:
+        raise SmsyncError(f"{where}: unknown agents {unknown}; known: {', '.join(agent_registry.AGENTS)}")
+    return v
 
 
 def write_user_config(hub_url: str, group: str, path: Path | None = None) -> Path:
@@ -204,7 +235,7 @@ class ProjectConfig:
     instructions: str | None = None
     include: list[str] = field(default_factory=lambda: ["*"])
     exclude: list[str] = field(default_factory=list)
-    clients: dict = field(default_factory=lambda: {"claude": True, "kimi": True, "opencode": True})
+    clients: dict = field(default_factory=lambda: {k: True for k in agent_registry.DEFAULT_AGENTS})
 
     @property
     def group(self) -> str:
@@ -219,8 +250,12 @@ class ProjectConfig:
             groups=list(self.groups),
             mode=self.mode,
             materialize="copy",  # project skills are committed to git: real files, never symlinks
-            claude_links=(self.root / ".claude" / "skills") if self.claude_links else None,
-            claude_links_relative=True,
+            links=[
+                self.root / a.project_skills
+                for k, a in agent_registry.AGENTS.items()
+                if a.project_skills and self.clients.get(k) and (k != "claude" or self.claude_links)
+            ],
+            links_relative=True,
             include=self.include,
             exclude=self.exclude,
             instructions_file=(self.root / self.instructions) if self.instructions else None,
@@ -246,8 +281,9 @@ def load_project(root: Path) -> ProjectConfig:
     sd = str(d.get("skills_dir") or ".agents/skills")
     if os.path.isabs(sd) or ".." in Path(sd).parts:
         raise SmsyncError(f"{where}: skills_dir must be a relative path inside the project")
-    clients = {"claude": True, "kimi": True, "opencode": True}
+    clients = {k: True for k in agent_registry.DEFAULT_AGENTS}
     clients.update({k: bool(v) for k, v in (d.get("clients") or {}).items()})
+    _agents([k for k in clients], f"{where} [clients]")
     return ProjectConfig(
         root=root,
         groups=groups,
