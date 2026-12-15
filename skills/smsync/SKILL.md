@@ -26,9 +26,12 @@ groups.
 
 Most agents read `.agents/skills` directly; for the others (Claude Code, Kiro, CodeBuddy, Qoder,
 Trae, ...) smsync symlinks each skill into their own skill dir. `smsync agents` lists every
-supported agent with its skill dir and MCP files. Ask the user which agents they use and put them
-in `agents = [...]` in `~/.config/smsync/config.toml` (and under `[clients]` in a project's
-`smsync.toml`).
+supported agent with its skill dir and MCP files; `smsync agents --detect` shows which are
+installed here. New configs use `agents = "auto"` (follow detection: skill links are made
+automatically). Show the user the detected list and let them correct it (e.g.
+`agents = ["auto", "trae"]`); put project agents under `[clients]` in `smsync.toml`.
+`smsync clients write` asks before changing files when run in a terminal; when you run it for
+the user, show the `--dry-run` output first and pass `--yes` only after they agree.
 
 ## Rules for the agent
 

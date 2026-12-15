@@ -486,6 +486,72 @@ AGENTS: dict[str, Agent] = {
     ]
 }
 
+# How to tell an agent is installed: commands on PATH, or files only that agent creates. Shared
+# or generic locations are avoided on purpose (~/.gemini holds Gemini CLI and Antigravity,
+# ~/.grok both Grok Build and grok-cli, ~/.copilot may only hold skills other tools put there).
+DETECT: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "claude": (("claude",), ("~/.claude.json",)),
+    "kimi": (("kimi",), ("~/.kimi-code",)),
+    "opencode": (("opencode",), ("~/.config/opencode",)),
+    "codex": (("codex",), ("~/.codex/config.toml", "~/.codex/auth.json")),
+    "pi": ((), ("~/.pi/agent/settings.json", "~/.pi/agent/auth.json")),  # `pi` alone is too generic
+    "grok": ((), ("~/.grok/config.toml",)),  # `grok` is also grok-cli's command
+    "droid": (("droid",), ("~/.factory",)),
+    "amp": (("amp",), ("~/.config/amp",)),
+    "crush": (("crush",), ("~/.config/crush",)),
+    "warp": (("warp-terminal", "warp"), ("~/.warp",)),
+    "hermes": (("hermes",), ("~/.hermes/config.yaml",)),
+    "goose": (("goose",), ("~/.config/goose",)),
+    "vibe": (("vibe",), ("~/.vibe",)),
+    "cursor": (("cursor", "cursor-agent"), ("~/.cursor",)),
+    "gemini": (("gemini",), ("~/.gemini/settings.json",)),
+    "copilot": (("copilot",), ("~/.copilot/config.json", "~/.copilot/mcp-config.json")),
+    "devin": (("devin", "devin-desktop", "windsurf"), ("~/.config/devin", "~/.codeium/windsurf")),
+    "cline": (("cline",), ("~/.cline",)),
+    "kilo": (("kilo",), ("~/.config/kilo", "~/.kilo")),
+    "auggie": (("auggie",), ("~/.augment",)),
+    "qwen": (("qwen",), ("~/.qwen",)),
+    "mimo": (("mimo",), ("~/.config/mimocode",)),
+    "kiro": (("kiro", "kiro-cli"), ("~/.kiro",)),
+    "codebuddy": (("codebuddy", "cbc"), ("~/.codebuddy",)),
+    "dsh": (("dsh",), ("~/.dsh",)),
+    "qoder": (("qoder", "qodercli"), ("~/.qoder",)),
+    "qoder-cn": (("qodercn",), ("~/.qoder-cn",)),
+    "trae": (("trae",), ("~/.trae",)),
+    "trae-cn": ((), ("~/.trae-cn",)),
+    "zcode": (("zcode",), ("~/.zcode",)),
+    "antigravity": (("agy", "antigravity"), ("~/.gemini/antigravity", "~/.gemini/config")),
+    "junie": (("junie",), ("~/.junie",)),
+    "openhands": (("openhands",), ("~/.openhands",)),
+    "grok-cli": ((), ("~/.grok/user-settings.json",)),
+}
+
+
+def detect(key: str) -> list[str]:
+    """Why `key` looks installed here (empty: it does not)."""
+    import shutil
+
+    bins, paths = DETECT.get(key, ((), ()))
+    found = [f"command {b}" for b in bins if shutil.which(b)]
+    found += [p for p in paths if Path(p).expanduser().exists()]
+    return found
+
+
+def detected() -> list[str]:
+    return [k for k in AGENTS if detect(k)]
+
+
+def resolve(setting) -> list[str]:
+    """`agents` from the config: a list of keys, where "auto" stands for the detected agents."""
+    items = [setting] if isinstance(setting, str) else list(setting or [])
+    out: list[str] = []
+    for k in items:
+        for x in detected() if k == "auto" else [k]:
+            if x not in out:
+                out.append(x)
+    return out
+
+
 DEFAULT_AGENTS = [k for k, a in AGENTS.items() if a.default]
 MCP_AGENTS = [k for k, a in AGENTS.items() if a.mcp]
 

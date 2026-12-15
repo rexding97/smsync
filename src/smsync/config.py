@@ -28,10 +28,11 @@ max_delete = 2             # max deletions per cycle (safety net)
 # store = "~/.local/share/smsync/store"   # the local skill store (one copy of every skill)
 history = true             # keep the store in git: `smsync history`, `smsync restore`
 
-# AI agents you use on this machine (`smsync agents` lists them all). Most read ~/.agents/skills
-# directly; smsync symlinks skills into the own skill dir of those that do not (claude, hermes),
-# and `smsync clients write --user` writes MCP entries for these by default.
-agents = ["claude", "kimi", "opencode", "codex"]
+# AI agents you use on this machine. "auto" = the ones detected here (`smsync agents --detect`),
+# re-checked every cycle; or list them, e.g. ["auto", "trae"] or ["claude", "codex"].
+# Most read ~/.agents/skills directly; smsync symlinks skills into the own skill dir of the others,
+# and `smsync clients write --user` offers their MCP entries (it asks before changing files).
+agents = "auto"
 
 [global]                            # your personal view of the store
 dir = "~/.agents/skills"            # read directly by most agents
@@ -139,7 +140,17 @@ class UserConfig:
     exclude_files: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE_FILES))
     global_: dict = field(default_factory=dict)
     mcp: dict = field(default_factory=dict)
-    agents: list[str] = field(default_factory=lambda: list(agent_registry.DEFAULT_AGENTS))
+    agents_setting: Any = field(default_factory=lambda: list(agent_registry.DEFAULT_AGENTS))
+
+    @property
+    def agents(self) -> list[str]:
+        """The agents in use; "auto" is resolved by detection each time this is read."""
+        return agent_registry.resolve(self.agents_setting)
+
+    @property
+    def agents_auto(self) -> bool:
+        s = self.agents_setting
+        return s == "auto" or (isinstance(s, list) and "auto" in s)
 
     @property
     def mcp_env_var(self) -> str:
@@ -205,13 +216,13 @@ def load_user_config(path: Path | None = None) -> UserConfig:
         exclude_files=list(d.get("exclude_files") or DEFAULT_EXCLUDE_FILES),
         global_=dict(d.get("global") or {}),
         mcp=dict(d.get("mcp") or {}),
-        agents=_agents(d.get("agents", agent_registry.DEFAULT_AGENTS), str(path)),
+        agents_setting=_agents(d.get("agents", agent_registry.DEFAULT_AGENTS), str(path)),
     )
 
 
-def _agents(v, where: str) -> list[str]:
-    v = [v] if isinstance(v, str) else list(v or [])
-    unknown = [a for a in v if a not in agent_registry.AGENTS]
+def _agents(v, where: str, allow_auto: bool = True):
+    items = [v] if isinstance(v, str) else list(v or [])
+    unknown = [a for a in items if a not in agent_registry.AGENTS and not (allow_auto and a == "auto")]
     if unknown:
         raise SmsyncError(f"{where}: unknown agents {unknown}; known: {', '.join(agent_registry.AGENTS)}")
     return v
@@ -283,7 +294,7 @@ def load_project(root: Path) -> ProjectConfig:
         raise SmsyncError(f"{where}: skills_dir must be a relative path inside the project")
     clients = {k: True for k in agent_registry.DEFAULT_AGENTS}
     clients.update({k: bool(v) for k, v in (d.get("clients") or {}).items()})
-    _agents([k for k in clients], f"{where} [clients]")
+    _agents([k for k in clients], f"{where} [clients]", allow_auto=False)
     return ProjectConfig(
         root=root,
         groups=groups,

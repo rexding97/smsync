@@ -40,7 +40,12 @@
 
 ## 支持的 Agent
 
-在 `~/.config/smsync/config.toml` 的 `agents = [...]` 里列出你在这台电脑上用的 Agent（决定个人 skill 的链接和 `smsync clients write --user` 写哪些配置）；项目里在 `smsync.toml` 的 `[clients]` 下列出（决定项目 MCP 配置和项目 skill 链接）。`smsync agents` 会打印本机对应的表格。
+smsync 会自动检测本机装了哪些 Agent，依据是 `PATH` 里的命令，或只有该 Agent 才会创建的文件。`smsync agents --detect` 会列出检测结果和依据。`~/.config/smsync/config.toml` 里的 `agents = "auto"`（新配置的默认值）表示跟随检测结果：
+
+- **skill 链接自动建**：新装了某个 Agent，后台服务下一轮就把 skill 链接进它自己的目录（只针对不读 `~/.agents/skills` 的 Agent）。
+- **MCP 配置不自动写**：运行 `smsync clients write --user` 时，先列出要为检测到的 Agent 改哪些文件，确认后才写（`--yes` 跳过确认）。后台服务检测到新 Agent 时只在日志里提示。
+
+检测可能漏掉（比如没装命令的 IDE），也可能检测到你已经不用的。这时可以自己列，或在检测结果上追加：`agents = ["auto", "trae"]`、`agents = ["claude", "codex"]`。项目在 `smsync.toml` 的 `[clients]` 下列出用到的 Agent（决定项目 MCP 配置和项目 skill 链接）。`smsync agents` 会打印下表在本机对应的路径。
 
 - **Skill**：绝大多数 Agent 都读跨 Agent 通用目录 `~/.agents/skills` 和 `<项目>/.agents/skills`，这正是 smsync 的视图目录，不用额外处理；其余 Agent，smsync 会把每个 skill 软链接到它自己的目录（表中“链接”）。
 - **MCP**：配置指向 `<hub>/mcp/<分组>`，key 一律通过 `$SMSYNC_MCP_TOKEN` 按各 Agent 自己的语法引用（`${VAR}`、`${env:VAR}`、`{env:VAR}`、`bearer_token_env_var` 等）。JSON、TOML 文件直接修改（只改 smsync 自己的条目，其他内容和注释保留）；YAML 或 TOML 数组格式的文件，smsync 打印一段配置让你粘贴（表中“片段”）。MCP 配置无法从环境变量读取 key 的 Agent 不写 MCP：smsync 绝不把 key 写进文件。

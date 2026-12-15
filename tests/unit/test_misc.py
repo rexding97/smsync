@@ -214,15 +214,43 @@ class ConfigTests(Tmp):
 
     def test_agents_list_drives_skill_links(self):
         p = write_user_config("https://hub.example/", "common")
-        p.write_text(
-            p.read_text().replace('agents = ["claude", "kimi", "opencode", "codex"]', 'agents = ["pi", "hermes"]')
-        )
+        self.assertIn('agents = "auto"', p.read_text())  # new configs follow detection
+        p.write_text(p.read_text().replace('agents = "auto"', 'agents = ["pi", "hermes"]'))
         with mock.patch.dict(os.environ, {"HERMES_HOME": str(self.root / "h")}):
             v = load_user_config(p).global_view()
         self.assertEqual(v.links, [self.root / "h" / "skills"])
         p.write_text(p.read_text().replace('agents = ["pi", "hermes"]', 'agents = ["nope"]'))
         with self.assertRaises(SmsyncError):
             load_user_config(p)
+
+    def _fake_machine(self):
+        """A HOME with Kiro's dir and a PATH with only a `gemini` command."""
+        home, bin_ = self.root / "home", self.root / "bin"
+        (home / ".kiro").mkdir(parents=True)
+        bin_.mkdir()
+        (bin_ / "gemini").write_text("#!/bin/sh\n")
+        os.chmod(bin_ / "gemini", 0o755)
+        return mock.patch.dict(os.environ, {"HOME": str(home), "PATH": str(bin_)})
+
+    def test_detection_uses_commands_and_agent_specific_files(self):
+        from smsync import agents
+
+        with self._fake_machine():
+            self.assertEqual(agents.detected(), ["gemini", "kiro"])
+            self.assertEqual(agents.detect("gemini"), ["command gemini"])
+            self.assertEqual(agents.detect("kiro"), ["~/.kiro"])
+            (Path.home() / ".gemini").mkdir()  # shared by Gemini CLI and Antigravity: not a signal
+            self.assertNotIn("antigravity", agents.detected())
+            self.assertEqual(agents.resolve(["auto", "trae", "kiro"]), ["gemini", "kiro", "trae"])
+
+    def test_auto_agents_link_detected_skill_dirs(self):
+        p = self.root / "c.toml"
+        p.write_text('hub_url = "https://h"\nagents = "auto"\n[global]\ngroups = ["common"]\n')
+        with self._fake_machine():
+            cfg = load_user_config(p)
+            self.assertTrue(cfg.agents_auto)
+            self.assertEqual(cfg.agents, ["gemini", "kiro"])
+            self.assertEqual(cfg.global_view().links, [Path.home() / ".kiro" / "skills"])  # gemini reads .agents
 
     def test_old_config_without_agents_keeps_claude_links(self):
         p = self.root / "old.toml"
@@ -299,6 +327,27 @@ class CliTests(Tmp):
             rc = main(["status"])
         self.assertEqual(rc, 1)
         self.assertIn("smsync: error:", err.getvalue())
+
+    def test_clients_write_asks_before_changing_files(self):
+        from smsync.config import write_user_config as wuc
+
+        p = wuc("https://hub.example", "common")
+        p.write_text(p.read_text().replace('agents = "auto"', 'agents = ["kimi"]'))
+        kimi = self.root / "kimi"
+        with (
+            mock.patch.dict(os.environ, {"KIMI_CODE_HOME": str(kimi)}),
+            mock.patch("sys.stdin.isatty", return_value=True),
+            redirect_stdout(StringIO()),
+            mock.patch("sys.stderr", StringIO()),
+        ):
+            with mock.patch("builtins.input", return_value="n"):
+                self.assertEqual(main(["clients", "write", "--user"]), 1)
+            self.assertFalse((kimi / "mcp.json").exists())
+            with mock.patch("builtins.input", return_value="y"):
+                self.assertEqual(main(["clients", "write", "--user"]), 0)
+            self.assertTrue((kimi / "mcp.json").exists())
+            with mock.patch("builtins.input", side_effect=AssertionError("asked although nothing changes")):
+                self.assertEqual(main(["clients", "write", "--user"]), 0)
 
     def test_skill_install_uses_bundled_skill(self):
         with redirect_stdout(StringIO()):

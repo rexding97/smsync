@@ -64,9 +64,20 @@ releases will keep working, but no new features or fixes are planned after that 
 
 ## Supported agents
 
-Pick the agents you use with `agents = [...]` in `~/.config/smsync/config.toml` (personal skills,
-`smsync clients write --user`) and with `[clients]` in a project's `smsync.toml` (project MCP
-files and project skill links). `smsync agents` prints the same table for your machine.
+smsync detects the agents installed on a machine (`smsync agents --detect` shows what it found
+and why: their commands on `PATH`, or files only that agent creates). `agents = "auto"` in
+`~/.config/smsync/config.toml`, the default for new configs, follows detection:
+
+- **Skill links are automatic**: when an agent appears, the service links skills into its own
+  skill dir on the next cycle (only for agents that do not read `~/.agents/skills`).
+- **MCP config is not**: `smsync clients write --user` lists the files it would change for the
+  detected agents and asks before writing (`--yes` skips the question). The service only logs a
+  hint when it detects a new agent.
+
+Detection can miss an agent (an IDE that installs no command) or find one you no longer use. List
+them yourself instead, or add to detection: `agents = ["auto", "trae"]`, `agents = ["claude",
+"codex"]`. Projects pick their agents under `[clients]` in `smsync.toml` (project MCP files and
+project skill links). `smsync agents` prints the table below for your machine.
 
 - **Skills**: almost every agent reads the cross-agent directories `~/.agents/skills` and
   `<project>/.agents/skills`, which are smsync's views already. For the others smsync symlinks
@@ -246,7 +257,7 @@ hub_url = "https://mcphub.example.com"
 interval = 20
 max_delete = 2
 history = true                      # keep the store in git (needs git)
-agents = ["claude", "kimi", "opencode", "codex"]   # see Supported agents / `smsync agents`
+agents = "auto"                     # detected agents, or a list; see Supported agents
 
 # store = "~/.local/share/smsync/store"
 
@@ -296,8 +307,8 @@ Credentials live in `~/.config/smsync/credentials.json` (mode 600). Environment 
 | `project init/add/remove/list` | per-project sync |
 | `group list/create` | MCPHub groups |
 | `key ensure`, `env` | group-scoped MCP key for AI clients (kept in scope automatically) |
-| `agents` | supported agents, their skill dirs and MCP files |
-| `clients write [--project] [--user] [--clients ...] [--dry-run]` | write MCP client configs |
+| `agents [--detect]` | supported agents, their skill dirs and MCP files; which are installed here |
+| `clients write [--project] [--user] [--clients ...] [--dry-run] [--yes]` | write MCP client configs (asks first) |
 | `skill list`, `skill groups NAME --add G --remove G` | inspect / change group membership |
 | `skill install` | install the bundled smsync skill |
 | `history [NAME] [-p] [-n N]`, `restore NAME REV` | version history of the store, roll a skill back |

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.4.0 - 2026-12-15
+
+- Agent detection: `agents = "auto"` (the default for new configs) uses the agents installed on
+  the machine, found by their commands or files only they create (`smsync agents --detect`
+  shows what was found and why). The service re-checks every cycle and links skills for a newly
+  installed agent by itself; it only logs a hint for MCP. `["auto", "trae"]` adds agents
+  detection misses. Existing configs keep their explicit list.
+- `smsync clients write` shows the files it would change and asks before writing when run in a
+  terminal (`--yes` skips the question).
+- The service now gets your shell's `PATH`, so it detects the same agents as your shell. Run
+  `smsync service install` again to pick that up.
+
 ## 0.3.0 - 2026-12-15
 
 - 30+ agents: agents are now declared in one registry (`smsync agents` lists them). New: Cursor /

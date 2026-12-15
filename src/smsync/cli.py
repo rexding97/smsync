@@ -99,6 +99,8 @@ def cmd_init(a) -> int:
     info = Hub(hub_url, Credentials()).public_config()
     write_user_config(hub_url, a.group, p)
     log(f"wrote {p} (hub {info.get('name', 'mcphub')} version {info.get('version', '?')})")
+    found = agents.detected()
+    log(f'agents detected here: {", ".join(found) or "none"} (agents = "auto"; see `smsync agents --detect`)')
     log("next: smsync login")
     return 0
 
@@ -186,7 +188,15 @@ def cmd_daemon(a) -> int:
             files = [user_config_path()] + [p / PROJECT_FILE for p in registered_projects()]
             files.append(data_dir() / "projects.json")
             new_stamp = tuple((str(f), f.stat().st_mtime if f.exists() else 0) for f in files)
+            found = tuple(agents.detected()) if cfg.agents_auto else ()
+            new_stamp += (found,)
             if new_stamp != stamp or syncer is None:
+                if stamp is not None and stamp[-1] and found != stamp[-1]:
+                    for k in sorted(set(found) - set(stamp[-1])):
+                        log(
+                            f"detected {agents.AGENTS[k].name}: its skills are linked if needed; "
+                            "add its MCP entry with `smsync clients write --user`"
+                        )
                 cfg = load_user_config()
                 fresh = _syncer(cfg, _hub(cfg))
                 if syncer:
@@ -388,12 +398,23 @@ def _skip_no_mcp(keys: list[str]) -> list[str]:
     return out
 
 
+def _edits_files(client: str) -> bool:
+    m = agents.AGENTS[client].mcp
+    return m.user_cli or m.fmt in ("json", "toml")
+
+
+def _confirm(question: str) -> bool:
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
 def cmd_clients_write(a) -> int:
     cfg = load_user_config()
     if not load_credentials_file().get("mcp_token"):
         warn(f"no MCP key yet; configs will reference ${cfg.mcp_env_var}, create it with `smsync key ensure`")
     chosen = _chosen_clients(a)
-    results: list[tuple[str, str, str]] = []
     if a.user:
         gv = cfg.global_view()
         if not gv:
@@ -401,7 +422,10 @@ def cmd_clients_write(a) -> int:
         keys = [
             k for k in _skip_no_mcp(chosen or cfg.agents) if agents.AGENTS[k].mcp.user or agents.AGENTS[k].mcp.user_cli
         ]
-        results = clients.write_user(keys, cfg.hub_url, gv.groups, cfg.mcp_env_var, cfg.mcp_server_name, a.dry_run)
+
+        def run(only: list[str], dry: bool) -> list[tuple[str, str, str]]:
+            return clients.write_user(only, cfg.hub_url, gv.groups, cfg.mcp_env_var, cfg.mcp_server_name, dry)
+
     else:
         root = _resolve_project(a.project)
         pc = load_project(root)
@@ -410,13 +434,24 @@ def cmd_clients_write(a) -> int:
             ag = agents.get(c)
             if on and ag.mcp and not ag.mcp.project:
                 log(f"{c:9} skipped    {ag.name} has no project MCP file; use `smsync clients write --user`")
-        results = [
-            (c, str(p), st)
-            for c, p, st in clients.write_project(
-                root, enabled, cfg.hub_url, pc.groups, cfg.mcp_env_var, cfg.mcp_server_name, a.dry_run
+        keys = [c for c, on in enabled.items() if on and agents.get(c).mcp]
+
+        def run(only: list[str], dry: bool) -> list[tuple[str, str, str]]:
+            res = clients.write_project(
+                root, {c: True for c in only}, cfg.hub_url, pc.groups, cfg.mcp_env_var, cfg.mcp_server_name, dry
             )
-        ]
-    for client, where, st in results:
+            return [(c, str(p), st) for c, p, st in res]
+
+    if not a.dry_run and not a.yes and sys.stdin.isatty():
+        # show what would change in files smsync edits, and ask first
+        plan = [r for r in run([k for k in keys if _edits_files(k)], True) if r[2] not in ("unchanged", "present")]
+        if plan:
+            for client, where, st in plan:
+                print(f"  {client:9} {st:10} {where}")
+            if not _confirm(f"write these {len(plan)} MCP config change(s)?"):
+                log("nothing written (pass --yes to skip this question)")
+                return 1
+    for client, where, st in run(keys, a.dry_run):
         log(f"{client:9} {st:10} {where}")
         note = agents.AGENTS[client].mcp.note
         if note and st not in ("unchanged", "present"):
@@ -427,6 +462,8 @@ def cmd_clients_write(a) -> int:
 
 def cmd_agents(a) -> int:
     """Table of known agents: where they read skills, where smsync puts their MCP entries."""
+    if a.detect:
+        return _agents_detect()
     try:
         mine = set(load_user_config().agents)
     except SmsyncError:
@@ -454,6 +491,29 @@ def cmd_agents(a) -> int:
             if note:
                 print(f"  {'':10} note:   {note}")
     print("\n* = in `agents` of your config. Project files: list them under [clients] in smsync.toml.")
+    return 0
+
+
+def _agents_detect() -> int:
+    try:
+        cfg = load_user_config()
+    except SmsyncError:
+        cfg = None
+    mine = set(cfg.agents) if cfg else set()
+    found = agents.detected()
+    if not found:
+        print("no supported agent detected on this machine")
+    for k in found:
+        mark = "*" if k in mine else " "
+        print(f"{mark} {k:11} {agents.AGENTS[k].name:40} ({', '.join(agents.detect(k))})")
+    print("\n* = in use by your config.")
+    if cfg and not cfg.agents_auto:
+        missing = [k for k in found if k not in mine]
+        if missing:
+            print(f"detected but not in `agents`: {', '.join(missing)}")
+        print('set `agents = "auto"` in your config to follow detection (an agent missed by detection,')
+        print('e.g. an IDE without a command, can be added: agents = ["auto", "trae"])')
+    print("MCP entries for these: `smsync clients write --user` (shows the changes and asks first)")
     return 0
 
 
@@ -688,6 +748,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_env)
 
     p = sub.add_parser("agents", help="supported AI agents: skill dirs and MCP config files")
+    p.add_argument("--detect", action="store_true", help="which agents are installed here, and why")
     p.set_defaults(fn=cmd_agents)
 
     cp = sub.add_parser("clients", help="AI client MCP configs").add_subparsers(dest="sub", required=True)
@@ -696,6 +757,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--user", action="store_true", help="write user-level configs for the [global] groups")
     p.add_argument("--clients", help="comma list of agents (default: `agents` / [clients]; see `smsync agents`)")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--yes", "-y", action="store_true", help="do not ask before changing files")
     p.set_defaults(fn=cmd_clients_write)
 
     sp = sub.add_parser("skill", help="skills: install the smsync skill, list, change groups").add_subparsers(

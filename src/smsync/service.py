@@ -39,6 +39,8 @@ def _env_passthrough() -> dict[str, str]:
         # agent homes that move skill dirs smsync links into
         "CLAUDE_CONFIG_DIR",
         "HERMES_HOME",
+        # agents = "auto" detects agents by their commands: see the same ones as your shell
+        "PATH",
     )
     return {k: os.environ[k] for k in keep if os.environ.get(k)}
 
