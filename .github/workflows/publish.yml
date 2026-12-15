@@ -1,8 +1,8 @@
 name: publish
 
-# Releases:  git tag v0.2.1 && git push origin v0.2.1   -> PyPI
-# Dry run:   Actions -> publish -> Run workflow           -> TestPyPI
-# Both use PyPI Trusted Publishing (OIDC); no API token is stored anywhere.
+# Release:  git tag v0.2.1 && git push origin v0.2.1   -> PyPI
+# Dry run:  Actions -> publish -> Run workflow           -> build + checks only, nothing uploaded
+# Uploads use PyPI Trusted Publishing (OIDC); no API token is stored anywhere.
 
 on:
   push:
@@ -36,24 +36,6 @@ jobs:
         with:
           name: dist
           path: dist/
-
-  publish-testpypi:
-    if: github.event_name == 'workflow_dispatch'
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: testpypi
-      url: https://test.pypi.org/p/smsync
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          repository-url: https://test.pypi.org/legacy/
 
   publish-pypi:
     if: github.ref_type == 'tag'
