@@ -98,6 +98,9 @@ git add smsync.toml .agents .claude .mcp.json .kimi-code/mcp.json opencode.json
 - 一个 skill 可以同时属于多个分组，但中央仓库里只有一份，所有视图看到的内容都一样。
 - `max_delete`（默认 2）限制单轮删除数量，删除类操作还要连续两轮都出现才执行；确认要批量删除时用 `smsync sync --max-delete N`。
 - 所有被覆盖或删除的版本都备份在 `~/.local/share/smsync/backups/`。
+- 版本历史（`history = true`，需要 git）：store 是一个本地 git 仓库，每个同步周期先提交本机修改
+  （`edit NAME`），再提交同步动作（`download NAME`、`upload NAME` 等），并记录主机名，只在本地不推送。
+  `smsync history [NAME] [-p]` 查看历史，`smsync restore NAME REV` 把 skill 回滚到旧版本，下次同步上传到所有机器。
 - 视图模式：`sync`（双向）、`pull`（只从 Hub 拉取；视图里的修改不会发布，Hub 有更新时会覆盖，先备份）、`off`。
 
 调整 skill 的分组（以 Hub 为准，网页上改也可以）：

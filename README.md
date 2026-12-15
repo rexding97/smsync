@@ -28,6 +28,9 @@ the source of truth.
 - **Edit anywhere.** An edit made in any view reaches the store, the hub and every other view and
   machine that shows the skill, with a real three-way merge (local / hub / last-synced base),
   conflict backups and a mass-deletion guard.
+- **Version history.** The store is a local git repository: every edit and every sync step is
+  committed, so `smsync history` shows who changed what and `smsync restore` rolls a skill back
+  on every machine.
 - **Per-project skills and MCP servers**: one `smsync.toml` in the repo lists the project's
   groups. Project skills are real files in `.agents/skills`, committed with the code.
 - **Client configs without secrets**: writes MCP entries for Claude Code (`.mcp.json`),
@@ -131,6 +134,10 @@ Every cycle runs three phases:
   accidental `rm -rf`; destructive steps must also be seen in two consecutive daemon cycles.
   `smsync sync --max-delete N` overrides the limit for one run.
 - Every overwritten or deleted copy goes to `~/.local/share/smsync/backups/`.
+- History (`history = true`, needs `git`): the store is a git repository. Each cycle commits local
+  edits first (`edit NAME`), then what the sync did (`download NAME`, `upload NAME`, ...), with the
+  host name. Commits stay local. `smsync history [NAME] [-p]` shows them;
+  `smsync restore NAME REV` puts a skill back to an earlier version and the next sync uploads it.
 - View modes: `sync` (both ways) and `pull` (hub -> view only; edits in the view are not
   published and are overwritten, with a backup, when the hub changes), or `off`.
 
@@ -152,6 +159,7 @@ smsync skill groups data-pipeline --remove common  # gone from views that only s
 hub_url = "https://mcphub.example.com"
 interval = 20
 max_delete = 2
+history = true                      # keep the store in git (needs git)
 
 # store = "~/.local/share/smsync/store"
 
@@ -201,6 +209,7 @@ Credentials live in `~/.config/smsync/credentials.json` (mode 600). Environment 
 | `clients write [--project] [--user] [--clients ...]` | write MCP client configs |
 | `skill list`, `skill groups NAME --add G --remove G` | inspect / change group membership |
 | `skill install` | install the bundled smsync skill |
+| `history [NAME] [-p] [-n N]`, `restore NAME REV` | version history of the store, roll a skill back |
 | `status`, `doctor` | inspect and diagnose |
 
 ## Limitations

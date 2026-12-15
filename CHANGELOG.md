@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.2 - 2026-12-15
+
+- Version history: the store is now a local git repository (`history = true`, the default; needs
+  `git`, skipped otherwise). Each cycle commits edits made on this machine before syncing
+  (`edit NAME`), so a download never loses a local version, and then what the sync did
+  (`download NAME`, `upload NAME`, ...), tagged with the host name. Nothing is pushed.
+- New commands: `smsync history [NAME] [-p] [-n N]` and `smsync restore NAME REV` (the restored
+  version is uploaded by the next sync and reaches every view and machine).
+
 ## 0.2.1 - 2026-12-15
 
 - The MCP key now follows the configuration automatically: `smsync sync` and the daemon (on start,

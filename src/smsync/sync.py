@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .config import View
+from .history import History
 from .hub import Hub
 from .store import Action, Store
 from .util import data_dir
@@ -24,11 +25,13 @@ class Syncer:
         force_upload: set[str] | None = None,
         state_root: Path | None = None,
         only: set[str] | None = None,
+        history: bool = False,
     ):
         root = state_root or data_dir()
         self.hub = hub
         self.store = Store(hub, store_dir, exclude_files, root, max_delete, dry_run, debounce, force_upload)
         self.views = [ViewSync(v, self.store, root, max_delete, debounce) for v in views]
+        self.history = History(store_dir, history, dry_run)
         self.only = only  # view keys to ingest/materialize (None = all); the store always sees every group
 
     def adopt_runtime(self, old: Syncer) -> None:
@@ -42,6 +45,7 @@ class Syncer:
                 vs.warned, vs.pending_removals = p.warned, p.pending_removals
 
     def cycle(self) -> list[Action]:
+        self.history.snapshot_local()
         hub_skills = self.hub.list_skills()
         groups = {g["name"]: g for g in self.hub.list_groups()}
         active = [vs for vs in self.views if vs.resolve(groups)]
@@ -59,4 +63,5 @@ class Syncer:
         for vs in work:
             done += vs.materialize(catalog)
             vs.push_instructions(groups)
+        self.history.record(done)
         return done

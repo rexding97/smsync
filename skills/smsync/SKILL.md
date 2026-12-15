@@ -110,6 +110,8 @@ get `smsync-<group>` entries).
 - Move a skill out of the personal view: `smsync skill groups <skill> --remove common`.
 - Edits made in the MCPHub web UI come back down automatically.
 - `smsync status`, `smsync doctor`, `smsync skill list`, `smsync group list`, `smsync project list`.
+- History: `smsync history [skill] [-p]` (who changed what, from which host);
+  `smsync restore <skill> <rev>` rolls a skill back everywhere (the next sync uploads it).
 
 ## 6. Troubleshooting
 
@@ -124,6 +126,7 @@ get `smsync-<group>` entries).
 | `group ... does not exist` | `smsync group create <name>` |
 | Client cannot connect / 401 on `/mcp/<group>` | `smsync key ensure`, then a new shell (`echo ${SMSYNC_MCP_TOKEN:+set}`), then restart the client. |
 | `another smsync sync/daemon is running` | The service holds the lock; use `smsync service status` or stop it before manual runs. |
+| Wrong edit / want an old version | `smsync history <skill> -p`, then `smsync restore <skill> <rev>` |
 | Lost local files | `~/.local/share/smsync/backups/<time>-<reason>/` holds every overwritten or deleted copy. |
 | Start over on a machine | stop the service, delete `~/.local/share/smsync/state/` and `store/`, run `smsync sync` (hub wins, local copies backed up). |
 

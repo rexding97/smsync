@@ -25,6 +25,7 @@ hub_url = "{hub_url}"
 interval = 20              # seconds between daemon cycles
 max_delete = 2             # max deletions per cycle (safety net)
 # store = "~/.local/share/smsync/store"   # the local skill store (one copy of every skill)
+history = true             # keep the store in git: `smsync history`, `smsync restore`
 
 [global]                            # your personal view of the store
 dir = "~/.agents/skills"            # Kimi Code / OpenCode read this directly
@@ -123,6 +124,7 @@ class UserConfig:
     interval: int = 20
     max_delete: int = 2
     store: Path | None = None
+    history: bool = True
     exclude_files: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE_FILES))
     global_: dict = field(default_factory=dict)
     mcp: dict = field(default_factory=dict)
@@ -177,6 +179,7 @@ def load_user_config(path: Path | None = None) -> UserConfig:
         interval=int(d.get("interval", 20)),
         max_delete=int(d.get("max_delete", 2)),
         store=expand(d["store"]) if d.get("store") else None,
+        history=bool(d.get("history", True)),
         exclude_files=list(d.get("exclude_files") or DEFAULT_EXCLUDE_FILES),
         global_=dict(d.get("global") or {}),
         mcp=dict(d.get("mcp") or {}),

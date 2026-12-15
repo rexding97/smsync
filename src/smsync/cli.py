@@ -28,8 +28,10 @@ from .config import (
     write_project_file,
     write_user_config,
 )
+from .history import History
 from .hub import Credentials, Hub, HubError
 from .keys import sync_mcp_key_scope, wanted_groups
+from .localfs import valid_name
 from .sync import Syncer
 from .util import SmsyncError, atomic_write, config_dir, data_dir, log, read_json, set_verbose, warn
 
@@ -62,7 +64,7 @@ def _syncer(cfg, hub: Hub, **kw) -> Syncer:
     views = _views(cfg)
     if not views:
         raise SmsyncError("nothing to sync (no [global] groups and no registered projects)")
-    return Syncer(hub, views, cfg.store_dir, cfg.exclude_files, max_delete=cfg.max_delete, **kw)
+    return Syncer(hub, views, cfg.store_dir, cfg.exclude_files, max_delete=cfg.max_delete, history=cfg.history, **kw)
 
 
 def _groups_by_name(hub: Hub) -> dict[str, dict]:
@@ -415,6 +417,24 @@ def cmd_skill_install(a) -> int:
     return 0
 
 
+def cmd_history(a) -> int:
+    cfg = load_user_config()
+    if a.skill and not valid_name(a.skill):
+        raise SmsyncError(f"invalid skill name {a.skill!r}")
+    out = History(cfg.store_dir, cfg.history).log(a.skill, a.patch, a.n)
+    print(out.rstrip() if out else "no history yet (it starts with the next sync)")
+    return 0
+
+
+def cmd_restore(a) -> int:
+    cfg = load_user_config()
+    if not valid_name(a.skill):
+        raise SmsyncError(f"invalid skill name {a.skill!r}")
+    History(cfg.store_dir, cfg.history).restore(a.skill, a.rev)
+    log(f"restored {a.skill} to {a.rev}; the next sync uploads it to the hub and every view")
+    return 0
+
+
 def cmd_skill_list(a) -> int:
     cfg = load_user_config()
     hub = _hub(cfg)
@@ -628,6 +648,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--remove", action="append", metavar="GROUP")
     p.add_argument("--yes", action="store_true", help="allow leaving the skill in no group")
     p.set_defaults(fn=cmd_skill_groups)
+
+    p = sub.add_parser("history", help="version history of the skills in the store")
+    p.add_argument("skill", nargs="?", help="only this skill")
+    p.add_argument("-p", "--patch", action="store_true", help="show the changes")
+    p.add_argument("-n", type=int, default=30, help="number of entries (default 30)")
+    p.set_defaults(fn=cmd_history)
+    p = sub.add_parser("restore", help="put a skill back to an earlier version (see `smsync history`)")
+    p.add_argument("skill")
+    p.add_argument("rev", help="commit from `smsync history`")
+    p.set_defaults(fn=cmd_restore)
 
     p = sub.add_parser("service", help="manage the background service (systemd / launchd)")
     p.add_argument("action", choices=["install", "uninstall", "status"])
