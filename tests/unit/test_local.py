@@ -21,7 +21,7 @@ from smsync.config import View, load_user_config
 from smsync.history import History
 from smsync.importer import apply, choose, scan
 from smsync.localhub import LocalHub
-from smsync.mcpconfig import McpConfig
+from smsync.mcpconfig import McpConfig, group_server_names
 from smsync.sources import Sources, find_skill_dir, from_skills_cli_lock, parse_spec
 from smsync.util import SmsyncError
 
@@ -152,7 +152,7 @@ class TomlEditTests(unittest.TestCase):
             tomledit.set_list(p, None, "exclude", ["bar"])
             text = p.read_text()
             self.assertIn('groups = ["a", "b"]   # note', text)
-            self.assertIn('[global]  # mine', text)
+            self.assertIn("[global]  # mine", text)
             self.assertEqual(tomledit.get_list(p, "global", "exclude"), ["foo"])
             self.assertEqual(tomledit.get_list(p, "global", "disabled_groups"), ["b"])
             self.assertEqual(tomledit.get_list(p, None, "exclude"), ["bar"])
@@ -317,8 +317,9 @@ class LocalCliTests(LocalBase):
             body = f"---\nname: demo\ndescription: d\n---\n{upstream['v']}\n".encode()
             return "demo", upstream["commit"], "skills/demo", {"SKILL.md": body}
 
-        with mock.patch("smsync.cli.srcmod.fetch", side_effect=fake_fetch), mock.patch(
-            "smsync.cli.srcmod.resolve_commit", side_effect=lambda repo, ref: upstream["commit"]
+        with (
+            mock.patch("smsync.cli.srcmod.fetch", side_effect=fake_fetch),
+            mock.patch("smsync.cli.srcmod.resolve_commit", side_effect=lambda repo, ref: upstream["commit"]),
         ):
             rc, out, err = self.run_cli(["skill", "add", "acme/tools@demo"])
             self.assertEqual(rc, 0, err)
@@ -352,3 +353,105 @@ class LocalCliTests(LocalBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HubConnectTests(LocalBase):
+    """local mode -> FakeHub and back."""
+
+    def setUp(self):
+        super().setUp()
+        from fakehub import FakeHub
+
+        self.fake = FakeHub()
+        self.hcommon = self.fake.add_group("common")
+        self.mcp.add_server("files", {"command": "fs-server", "args": ["~/work"]})
+        self.mcp.add_server(
+            "web", {"type": "streamable-http", "url": "https://x/mcp", "headers": {"Authorization": "Bearer s"}}
+        )
+        self.mcp.bind("common", "files")
+        self.mcp.bind("common", "web")
+        self.mcp.save()
+        self.m.write("alpha")
+        self.m.write("beta")
+        self.m.sync()
+
+    def plan(self, **kw):
+        from smsync.hubconnect import plan_connect
+
+        return plan_connect(
+            self.hub, self.fake, set(kw.get("share", [])), set(kw.get("keep", [])), kw.get("all", False)
+        )
+
+    def apply(self, plan):
+        from smsync.hubconnect import apply_connect
+        from smsync.localfs import SkillDir
+
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            apply_connect(
+                plan, self.hub, self.fake, SkillDir(self.m.store, self.m.exclude_files), History(self.m.store)
+            )
+
+    def test_connect_moves_groups_skills_and_shared_servers(self):
+        self.fake.put_skill("beta", {"SKILL.md": (self.m.store / "beta" / "SKILL.md").read_bytes()}, groups=[])
+        p = self.plan()
+        self.assertEqual(p.create_groups, ["work"])
+        acts = {s.name: s.action for s in p.skills}
+        self.assertEqual(acts, {"alpha": "upload", "beta": "same"})
+        share = {s.name: s.share for s in p.servers}
+        self.assertEqual(share, {"files": False, "web": True})  # stdio stays, http is shared
+        self.assertEqual(next(s for s in p.servers if s.name == "web").secrets, ["headers.Authorization"])
+        self.apply(p)
+        self.assertIn("work", self.fake.groups_by_name())
+        self.assertEqual(self.fake.by_name("alpha")["groupIds"], [self.hcommon["id"]])
+        self.assertEqual(self.fake.by_name("beta")["groupIds"], [self.hcommon["id"]])
+        self.assertEqual(self.fake.servers["web"]["config"]["url"], "https://x/mcp")
+        self.assertEqual(self.fake.groups_by_name()["common"]["servers"][0]["name"], "web")
+        mc = McpConfig(self.mcp.path)
+        self.assertEqual(sorted(mc.servers), ["files"])  # the hub serves "web" now
+        self.assertEqual(mc.local_only(), ["files"])
+        # the store then syncs with the hub without changes
+        self.m.hub = self.fake
+        self.assertEqual(self.m.sync(), [])
+
+    def test_conflicts_need_a_choice_and_keep_the_loser(self):
+        self.fake.put_skill(
+            "alpha", {"SKILL.md": b"---\nname: alpha\ndescription: hub\n---\nhub\n"}, groups=[self.hcommon["id"]]
+        )
+        p = self.plan()
+        self.assertEqual([c.name for c in p.conflicts], ["alpha"])
+        self.apply(p)  # no choice: skipped, nothing overwritten
+        self.assertIn("hub", self.fake.content[self.fake.by_name("alpha")["id"]]["SKILL.md"].decode())
+        p = self.plan()
+        p.conflicts[0].choice = "hub"
+        self.apply(p)
+        self.assertIn("hub", (self.m.store / "alpha" / "SKILL.md").read_text())
+        log = History(self.m.store).log("alpha", False, 5)
+        self.assertIn("took the hub's version of alpha", log)
+        older = log.splitlines()[1].split()[0]  # the local version, one commit before
+        self.assertIn("v1", History(self.m.store).git("show", f"{older}:alpha/SKILL.md").stdout)
+
+    def test_disconnect_copies_groups_membership_and_servers(self):
+        from smsync.hubconnect import disconnect
+        from smsync.localfs import SkillDir
+
+        p = self.plan(all=True)
+        self.apply(p)
+        self.m.hub = self.fake
+        self.m.sync()
+        # back to local: wipe local state first to prove it is rebuilt from the hub
+        self.mcp.doc = {}
+        self.mcp.load()
+        self.mcp.doc["mcpServers"], self.mcp.doc["groups"] = {}, []
+        self.mcp.save()
+        local = LocalHub(
+            self.m.store, self.m.exclude_files, McpConfig(self.mcp.path), self.root / "m" / "registry2.json"
+        )
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            counts = disconnect(self.fake, local, ["common"], SkillDir(self.m.store, self.m.exclude_files))
+        self.assertEqual(counts, {"groups": 1, "skills": 2, "servers": 2})
+        mc = McpConfig(self.mcp.path)
+        self.assertEqual(sorted(mc.servers), ["files", "web"])
+        self.assertEqual(sorted(group_server_names(mc.group("common"))), ["files", "web"])
+        self.m.hub = local
+        self.assertEqual(self.m.sync(), [])
+        self.assertEqual(sorted(s["name"] for s in local.list_skills()), ["alpha", "beta"])

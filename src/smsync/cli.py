@@ -6,15 +6,13 @@ import argparse
 import fcntl
 import getpass
 import os
-import re
 import socket
 import sys
 import time
 from importlib import resources
 from pathlib import Path
-from urllib.parse import unquote
 
-from . import __version__, agents, clients, importer, mcpimport, service, tomledit
+from . import __version__, agents, clients, hubconnect, importer, mcpimport, service, tomledit
 from . import sources as srcmod
 from .config import (
     PROJECT_FILE,
@@ -32,7 +30,7 @@ from .config import (
     write_user_config,
 )
 from .history import History
-from .hub import BinaryFile, Credentials, Hub, HubError
+from .hub import Credentials, Hub, HubError
 from .keys import sync_mcp_key_scope, wanted_groups
 from .localfs import SkillDir, valid_name
 from .localhub import LocalHub
@@ -132,7 +130,7 @@ def cmd_init(a) -> int:
     log("  smsync import skills          # collect the skills already in your agents' dirs")
     log("  smsync import mcp             # collect their MCP servers into one gateway")
     log("  smsync sync && smsync service install")
-    log("  smsync clients write --user   # point every agent at http://127.0.0.1:%d/mcp/%s" % (cfg.gateway_port, a.group))
+    log(f"  smsync clients write --user   # point every agent at http://127.0.0.1:{cfg.gateway_port}/mcp/{a.group}")
     log("later, for several machines: smsync hub connect https://your-mcphub")
     return 0
 
@@ -150,12 +148,19 @@ def cmd_login(a) -> int:
         save_credentials_file(creds)
         log("stored username/password in", config_dir() / "credentials.json", "(mode 600)")
         return 0
+    _create_sync_key(hub, cfg.hub_url, cfg.insecure_tls, username)
+    return 0
+
+
+def _create_sync_key(hub: Hub, hub_url: str, insecure: bool, username: str) -> str:
+    """Create (rotate) this machine's sync key with a logged-in hub; store it. Returns the token."""
+    creds = load_credentials_file()
     name = f"smsync-sync@{HOST}"
     for k in hub.list_keys():
         if k.get("name") == name:
             hub.delete_key(k["id"])  # token is only shown once: rotate instead of reusing
     key = hub.create_key(name, "all")
-    probe = Hub(cfg.hub_url, Credentials(api_key=key["token"]), insecure=cfg.insecure_tls)
+    probe = Hub(hub_url, Credentials(api_key=key["token"]), insecure=insecure)
     probe.list_skills()
     creds.pop("password", None)
     creds.update(api_key=key["token"], api_key_id=key["id"], username=username)
@@ -164,7 +169,7 @@ def cmd_login(a) -> int:
         f"created hub key {name!r} (access: all) and stored it in {config_dir() / 'credentials.json'}; "
         "your password was not saved"
     )
-    return 0
+    return key["token"]
 
 
 def cmd_logout(a) -> int:
@@ -593,7 +598,9 @@ def _gateway_probe(cfg) -> str:
         with urllib.request.urlopen(f"{cfg.gateway_url}/healthz", timeout=3) as r:
             body = r.read().decode(errors="replace")
     except Exception as e:
-        raise SmsyncError(f"{cfg.gateway_url} not answering ({e}); is the service running? (smsync service install)")
+        raise SmsyncError(
+            f"{cfg.gateway_url} not answering ({e}); is the service running? (smsync service install)"
+        ) from None
     return f"{cfg.gateway_url} ({body.strip()})"
 
 
@@ -682,8 +689,13 @@ def cmd_clients_write(a) -> int:
 
         def run(only: list[str], dry: bool) -> list[tuple[str, str, str]]:
             res = clients.write_project(
-                root, {c: True for c in only}, base, [g for g in pc.groups if g not in pc.disabled_groups], env_var,
-                cfg.mcp_server_name, dry,
+                root,
+                {c: True for c in only},
+                base,
+                [g for g in pc.groups if g not in pc.disabled_groups],
+                env_var,
+                cfg.mcp_server_name,
+                dry,
             )
             return [(c, str(p), st) for c, p, st in res]
 
@@ -787,10 +799,42 @@ def cmd_skill_install(a) -> int:
     return 0
 
 
+def _hub_skill(cfg, name: str) -> tuple[Hub, dict]:
+    hub = _hub(cfg)
+    sk = next((s for s in hub.list_skills() if s["name"] == name), None)
+    if sk is None:
+        raise SmsyncError(f"no skill named {name!r} on the hub")
+    return hub, sk
+
+
+def _local_time(iso: str | None) -> str:
+    from datetime import datetime
+
+    try:
+        return datetime.fromisoformat(str(iso).replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d %H:%M")
+    except ValueError:
+        return str(iso or "?")[:16]
+
+
 def cmd_history(a) -> int:
     cfg = load_user_config()
     if a.skill and not valid_name(a.skill):
         raise SmsyncError(f"invalid skill name {a.skill!r}")
+    if a.hub:
+        if not a.skill:
+            raise SmsyncError("--hub needs a skill name")
+        hub, sk = _hub_skill(cfg, a.skill)
+        revs = hub.list_revisions(sk["id"])
+        if not revs:
+            print("no revisions on the hub (needs an MCPHub with Skill revision history)")
+        for r in sorted(revs, key=lambda r: -int(r.get("revision") or 0))[: a.n]:
+            who = (r.get("actor") or {}).get("keyName") or (r.get("actor") or {}).get("username") or "?"
+            extra = " (current)" if r.get("current") else ""
+            extra += f" (restored from {r['restoredFrom']})" if r.get("restoredFrom") else ""
+            print(
+                f"{r.get('revision')}\t{_local_time(r.get('createdAt'))}\t{r.get('fileCount')} files\tby {who}{extra}"
+            )
+        return 0
     out = History(cfg.store_dir, cfg.history).log(a.skill, a.patch, a.n)
     print(out.rstrip() if out else "no history yet (it starts with the next sync)")
     return 0
@@ -800,6 +844,13 @@ def cmd_restore(a) -> int:
     cfg = load_user_config()
     if not valid_name(a.skill):
         raise SmsyncError(f"invalid skill name {a.skill!r}")
+    if a.hub:
+        if not str(a.rev).isdigit():
+            raise SmsyncError("--hub takes a revision number from `smsync history NAME --hub`")
+        hub, sk = _hub_skill(cfg, a.skill)
+        hub.restore_revision(sk["id"], int(a.rev))
+        log(f"restored {a.skill} to hub revision {a.rev}; every machine downloads it on its next sync")
+        return 0
     History(cfg.store_dir, cfg.history).restore(a.skill, a.rev)
     log(f"restored {a.skill} to {a.rev}; the next sync uploads it to the hub and every view")
     return 0
@@ -991,7 +1042,10 @@ def cmd_skill_source(a) -> int:
         return 0
     if not a.spec:
         rec = src.get(a.name)
-        print(f"{a.name}: " + (f"{rec['repo']} path={rec.get('path')!r} commit={rec.get('commit')}" if rec else "no source"))
+        print(
+            f"{a.name}: "
+            + (f"{rec['repo']} path={rec.get('path')!r} commit={rec.get('commit')}" if rec else "no source")
+        )
         return 0
     spec = srcmod.parse_spec(a.spec)
     if spec.skill is None and spec.path is None:
@@ -1007,7 +1061,10 @@ def cmd_skill_source(a) -> int:
     # (base = local) and the next `skill update` replaces it with the upstream version.
     src.set(a.name, spec.repo, spec.ref, path, commit if same else None, store.scan(a.name))
     src.save()
-    log(f"{a.name}: source {spec.repo} ({path or 'repository root'})" + ("" if same else "; differs from upstream, `smsync skill update` will fetch it"))
+    log(
+        f"{a.name}: source {spec.repo} ({path or 'repository root'})"
+        + ("" if same else "; differs from upstream, `smsync skill update` will fetch it")
+    )
     return 0
 
 
@@ -1093,7 +1150,10 @@ def cmd_import_skills(a) -> int:
         raise SmsyncError("[global] has no groups (or mode = off): there is no personal view to import into")
     items = importer.scan(gv, cfg.store_dir, cfg.exclude_files, [Path(p) for p in a.from_dir or []])
     if not items:
-        log("nothing to import: no skills outside SMsync in " + ", ".join(str(p) for _k, p, _r in agents.skill_sources() if p.is_dir()))
+        log(
+            "nothing to import: no skills outside SMsync in "
+            + ", ".join(str(p) for _k, p, _r in agents.skill_sources() if p.is_dir())
+        )
         return 0
     interactive = sys.stdin.isatty() and not a.dry_run
     for it in items.values():
@@ -1113,7 +1173,9 @@ def cmd_import_skills(a) -> int:
             return 1
         if not _confirm(f"import {len(todo)} skill(s) into {gv.dir} (originals are backed up)?"):
             return 1
-    n = importer.apply(items, gv, cfg.store_dir, cfg.exclude_files, History(cfg.store_dir, cfg.history), srcmod.Sources())
+    n = importer.apply(
+        items, gv, cfg.store_dir, cfg.exclude_files, History(cfg.store_dir, cfg.history), srcmod.Sources()
+    )
     log(f"imported {n} skill(s)")
     _sync_now(cfg)
     return 0
@@ -1173,7 +1235,9 @@ def cmd_mcp_list(a) -> int:
     for n, c in sorted(mc.servers.items()):
         groups = [g["name"] for g in mc.groups if n in group_server_names(g)]
         what = c.get("command", "") + " " + " ".join(c.get("args") or []) if c.get("command") else c.get("url", "")
-        flags = ("" if c.get("enabled", True) is not False else " [disabled]") + (" [this machine only]" if n in local_only and not cfg.local else "")
+        flags = ("" if c.get("enabled", True) is not False else " [disabled]") + (
+            " [this machine only]" if n in local_only and not cfg.local else ""
+        )
         print(f"{n}\t{server_kind(c)}\tgroups={','.join(groups) or '-'}\t{what.strip()[:70]}{flags}")
     if cfg.gateway:
         print(f"\ngateway: {cfg.gateway_url}/mcp/<group>" + ("" if cfg.local else "  (+ the hub's groups)"))
@@ -1266,7 +1330,9 @@ def cmd_import_mcp(a) -> int:
     mc = McpConfig()
     group = _default_group(cfg, a.group)
     _mcp_group(cfg, mc, group)
-    ours = {cfg.mcp_server_name} | {f"{cfg.mcp_server_name}-{g}" for g in (cfg.global_view().groups if cfg.global_view() else [])}
+    ours = {cfg.mcp_server_name} | {
+        f"{cfg.mcp_server_name}-{g}" for g in (cfg.global_view().groups if cfg.global_view() else [])
+    }
     urls = [cfg.gateway_url] + ([cfg.hub_url.rstrip("/") + "/mcp/"] if cfg.hub_url else [])
     only = _chosen_clients(a)
     found, notes = mcpimport.scan(ours, urls, only)
@@ -1303,6 +1369,114 @@ def cmd_import_mcp(a) -> int:
         for client, where, st in clients.write_user(touched, base, gv.active_groups, env_var, cfg.mcp_server_name):
             log(f"{client:9} {st:10} {where}")
     log(f"agents now reach these servers through {cfg.gateway_url}/mcp/{group} (the service must run)")
+    return 0
+
+
+# ------------------------------------------------------------------ hub connect / disconnect
+def cmd_hub_connect(a) -> int:
+    cfg = load_user_config()
+    if not cfg.local:
+        raise SmsyncError(f"already connected to {cfg.hub_url} (smsync hub disconnect first)")
+    url = a.url.rstrip("/")
+    info = Hub(url, Credentials(), insecure=a.insecure).public_config()
+    log(f"hub {url} ({info.get('name', 'mcphub')} {info.get('version', '?')})")
+    creds = resolve_credentials()
+    if creds.api_key and not a.username:
+        hub = Hub(url, creds, insecure=a.insecure)
+    else:
+        username = a.username or input("MCPHub username: ").strip()
+        password = sys.stdin.readline().rstrip("\n") if a.password_stdin else getpass.getpass("MCPHub password: ")
+        login = Hub(url, Credentials(username=username, password=password), insecure=a.insecure)
+        login.login(username, password)
+        token = _create_sync_key(login, url, a.insecure, username)
+        hub = Hub(url, Credentials(api_key=token), insecure=a.insecure)
+    local = LocalHub(cfg.store_dir, cfg.exclude_files)
+    plan = hubconnect.plan_connect(local, hub, set(a.share or []), set(a.keep_local or []), a.share_all)
+    lines = hubconnect.describe_connect(plan)
+    print("\n".join(lines) if lines else "  nothing local to move (empty groups)")
+    interactive = sys.stdin.isatty() and not a.password_stdin
+    for c in plan.conflicts:
+        if a.prefer:
+            c.choice = a.prefer
+        elif interactive:
+            ans = ""
+            while ans not in ("l", "h", "s"):
+                try:
+                    ans = input(f"{c.name} differs on the hub: keep [l]ocal, take [h]ub, [s]kip? ").strip().lower()[:1]
+                except EOFError:
+                    ans = "s"
+            c.choice = {"l": "local", "h": "hub", "s": "skip"}[ans]
+        else:
+            raise SmsyncError(
+                f"skills differ from the hub's: {', '.join(c.name for c in plan.conflicts)}; "
+                "decide with --prefer local|hub (the other side is backed up), nothing was changed"
+            )
+    if a.dry_run:
+        log("dry run: nothing changed")
+        return 0
+    if not a.yes:
+        if not interactive:
+            log("pass --yes to connect (or --dry-run to only look)")
+            return 1
+        if not _confirm(f"connect to {url} and move the items above?"):
+            return 1
+    apply_lock = None
+    try:
+        apply_lock = _lock()
+    except SmsyncError:
+        apply_lock = None  # the service runs: it waits for the config switch below
+    hubconnect.apply_connect(plan, local, hub, _store_dir(cfg), History(cfg.store_dir, cfg.history))
+    reg = local.registry_path
+    if reg.exists():
+        reg.rename(reg.with_name(f"local-registry.connected-{time.strftime('%Y%m%d-%H%M%S')}.json"))
+    tomledit.set_scalar(cfg.path, "hub_url", url)
+    tomledit.set_scalar(cfg.path, "backend", "hub")
+    if a.insecure:
+        tomledit.set_scalar(cfg.path, "insecure_tls", True)
+    cfg = load_user_config()
+    try:
+        cmd_key_ensure(argparse.Namespace())
+    except SmsyncError as e:
+        warn(f"MCP key: {e}")
+    if apply_lock is not None:
+        del apply_lock
+        _sync_now(cfg)
+    log(f"connected to {url}; the gateway now serves this machine's servers plus the hub's groups")
+    log(f"other machines: smsync init --hub {url} && smsync login && smsync sync")
+    return 0
+
+
+def cmd_hub_disconnect(a) -> int:
+    cfg = load_user_config()
+    _need_hub(cfg, "disconnect")
+    hub = _hub(cfg)
+    views = _views(cfg)
+    groups = wanted_groups(views)
+    log(f"copy groups {groups}, their skills' membership and MCP servers from {cfg.hub_url} to this machine")
+    if not a.yes:
+        if not sys.stdin.isatty():
+            log("pass --yes to disconnect")
+            return 1
+        if not _confirm("switch this machine to local mode? (the hub itself is not changed)"):
+            return 1
+    local = LocalHub(cfg.store_dir, cfg.exclude_files)
+    counts = hubconnect.disconnect(hub, local, groups, _store_dir(cfg))
+    if a.revoke:
+        creds = load_credentials_file()
+        for kid in (creds.get("mcp_key_id"), creds.get("api_key_id")):
+            if kid:
+                try:
+                    hub.delete_key(kid)
+                except HubError as e:
+                    warn(f"could not delete hub key {kid}: {e}")
+        save_credentials_file({})
+        env_file().unlink(missing_ok=True)
+    tomledit.set_scalar(cfg.path, "backend", "local")
+    log(
+        f"local mode: {counts['groups']} group(s), {counts['skills']} skill(s), {counts['servers']} server(s) copied; "
+        f"hub_url stays in {cfg.path} (`smsync hub connect` again later)"
+    )
+    log("point the agents at the local gateway: smsync clients write --user (and --project for projects)")
     return 0
 
 
@@ -1456,7 +1630,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = pj.add_parser("list", help="list registered projects")
     p.set_defaults(fn=cmd_project_list)
 
-    gp = sub.add_parser("group", help="groups: list, create, bind MCP servers, turn off in a view").add_subparsers(dest="sub", required=True)
+    gp = sub.add_parser("group", help="groups: list, create, bind MCP servers, turn off in a view").add_subparsers(
+        dest="sub", required=True
+    )
     p = gp.add_parser("list")
     p.set_defaults(fn=cmd_group_list)
     p = gp.add_parser("create")
@@ -1592,14 +1768,35 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("group")
     p.set_defaults(fn=cmd_mcp_serve)
 
+    hp = sub.add_parser("hub", help="connect an MCPHub (several machines) or go back to local mode")
+    hp = hp.add_subparsers(dest="sub", required=True)
+    p = hp.add_parser("connect", help="move local groups, skills and shared MCP servers to an MCPHub")
+    p.add_argument("url")
+    p.add_argument("--username")
+    p.add_argument("--password-stdin", action="store_true")
+    p.add_argument("--insecure", action="store_true", help="skip TLS verification (self-signed hubs)")
+    p.add_argument("--prefer", choices=["local", "hub"], help="for skills that differ on the hub")
+    p.add_argument("--share", action="append", metavar="SERVER", help="put this MCP server on the hub")
+    p.add_argument("--keep-local", action="append", metavar="SERVER", help="keep this MCP server on this machine")
+    p.add_argument("--share-all", action="store_true", help="put every MCP server on the hub")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--yes", "-y", action="store_true")
+    p.set_defaults(fn=cmd_hub_connect)
+    p = hp.add_parser("disconnect", help="copy what this machine uses from the hub and switch to local mode")
+    p.add_argument("--revoke", action="store_true", help="also delete this machine's keys on the hub")
+    p.add_argument("--yes", "-y", action="store_true")
+    p.set_defaults(fn=cmd_hub_disconnect)
+
     p = sub.add_parser("history", help="version history of the skills in the store")
     p.add_argument("skill", nargs="?", help="only this skill")
     p.add_argument("-p", "--patch", action="store_true", help="show the changes")
     p.add_argument("-n", type=int, default=30, help="number of entries (default 30)")
+    p.add_argument("--hub", action="store_true", help="the hub's revision history of the skill instead")
     p.set_defaults(fn=cmd_history)
     p = sub.add_parser("restore", help="put a skill back to an earlier version (see `smsync history`)")
     p.add_argument("skill")
-    p.add_argument("rev", help="commit from `smsync history`")
+    p.add_argument("rev", help="commit from `smsync history` (or a revision number with --hub)")
+    p.add_argument("--hub", action="store_true", help="restore a hub revision (every machine follows)")
     p.set_defaults(fn=cmd_restore)
 
     p = sub.add_parser("service", help="manage the background service (systemd / launchd)")

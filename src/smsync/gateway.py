@@ -271,7 +271,10 @@ class StdioUpstream(Upstream):
         with self.lock:
             if not self._alive():
                 if self.proc is not None:  # it ran fine before: restart now (failed starts back off)
-                    warn(f"[gateway] {self.name} exited with code {self.proc.returncode} (see {self.log_path}); restarting")
+                    warn(
+                        f"[gateway] {self.name} exited with code {self.proc.returncode} "
+                        f"(see {self.log_path}); restarting"
+                    )
                     self.proc = None
                     self.tools_cache = None
                 self._start()
@@ -571,7 +574,11 @@ class Gateway:
             return _err(mid, -32602, f"unknown tool or group: {e.args[0]}")
         except UpstreamError as e:
             if method == "tools/call":  # tool errors are results the model can see
-                return {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": str(e)}], "isError": True}}
+                return {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {"content": [{"type": "text", "text": str(e)}], "isError": True},
+                }
             return _err(mid, -32603, str(e))
         except _NoMethod:
             return _err(mid, -32601, f"method {method} not supported")
@@ -633,7 +640,11 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, code: int, body: Any = None, headers: dict | None = None) -> None:
-        data = b"" if body is None else (json.dumps(body, ensure_ascii=False).encode() if not isinstance(body, bytes) else body)
+        data = (
+            b""
+            if body is None
+            else (json.dumps(body, ensure_ascii=False).encode() if not isinstance(body, bytes) else body)
+        )
         self.send_response(code)
         for k, v in (headers or {}).items():
             self.send_header(k, v)
@@ -654,17 +665,18 @@ class _Handler(BaseHTTPRequestHandler):
         if origin and not re.match(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", origin):
             self._send(403, b"forbidden origin\n")
             return False
-        if self.token and token:
-            if self.headers.get("Authorization", "") != f"Bearer {self.token}":
-                self._send(401, b"unauthorized\n", {"WWW-Authenticate": "Bearer"})
-                return False
+        if self.token and token and self.headers.get("Authorization", "") != f"Bearer {self.token}":
+            self._send(401, b"unauthorized\n", {"WWW-Authenticate": "Bearer"})
+            return False
         return True
 
     def do_GET(self):
         if self.path.rstrip("/") == "/healthz":
             if not self._allowed(token=False):
                 return
-            self._send(200, f"ok smsync {__version__}; groups: {', '.join(self.gateway.group_names()) or '-'}\n".encode())
+            self._send(
+                200, f"ok smsync {__version__}; groups: {', '.join(self.gateway.group_names()) or '-'}\n".encode()
+            )
             return
         if not self._allowed():
             return
@@ -728,7 +740,8 @@ class HttpGateway:
     def start(self) -> None:
         self.thread.start()
         self.reaper.start()
-        log(f"[gateway] serving http://127.0.0.1:{self.port}/mcp/<group> (groups: {', '.join(self.gateway.group_names()) or '-'})")
+        groups = ", ".join(self.gateway.group_names()) or "-"
+        log(f"[gateway] serving http://127.0.0.1:{self.port}/mcp/<group> (groups: {groups})")
 
     def _reap(self) -> None:
         while True:

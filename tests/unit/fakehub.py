@@ -151,3 +151,24 @@ class FakeHub:
         self.calls.append(f"group {self.groups[gid]['name']}")
         self.groups[gid].update(fields)
         return self.groups[gid]
+
+    # servers with configs (hub connect / disconnect) ------------------------
+    def get_server(self, name):
+        s = self.servers.get(name)
+        if s is None:
+            raise HubError(f"GET /api/servers/{name} failed (HTTP 404)", 404)
+        return {"name": name, "status": "connected", "tools": [], "config": dict(s.get("config") or {})}
+
+    def create_server(self, name, config):
+        self.calls.append(f"create_server {name}")
+        if name in self.servers:
+            raise HubError("server exists", 400)
+        self.servers[name] = {"name": name, "config": dict(config)}
+        return self.servers[name]
+
+    def list_revisions(self, sid):
+        return [{"revision": 1, "current": True, "fileCount": len(self.content.get(sid, {}))}]
+
+    def restore_revision(self, sid, revision):
+        self.calls.append(f"restore {sid} {revision}")
+        return {}

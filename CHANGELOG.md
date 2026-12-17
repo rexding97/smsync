@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.8.0 - 2026-12-18
+
+Connect an MCPHub when you need several machines.
+
+- `smsync hub connect URL`: log in (per-machine key, password not stored), create the local groups
+  on the hub, upload the skills (where the hub already has a different version: ask, or
+  `--prefer local|hub`; the other copy is backed up, a taken hub version is recorded in history),
+  and choose which MCP servers to share (`--share`, `--keep-local`, `--share-all`; default: HTTP
+  servers shared, stdio servers kept on this machine). `--dry-run` shows the plan.
+- Hybrid gateway: in hub mode the local gateway serves each group's hub servers plus the servers
+  kept on this machine, behind the same `smsync` entry.
+- `smsync hub disconnect [--revoke]`: copy the groups, instructions, MCP servers and skill
+  membership this machine uses back to local mode.
+- `smsync history NAME --hub`, `smsync restore NAME REV --hub`: the hub's revision history of a
+  skill.
+- Hub revision times are shown in local time.
+- README and the bundled skill now describe SMsync as a local manager first, with MCPHub for
+  several machines.
+
 ## 0.7.0 - 2026-12-18
 
 One MCP gateway for every agent.

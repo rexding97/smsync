@@ -13,8 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fakehub import FakeHub
 
 from smsync.cli import main
-from smsync.sources import Sources, parse_spec
 from smsync.config import write_user_config
+from smsync.sources import Sources, parse_spec
 from smsync.util import SmsyncError
 
 SKILL = "---\nname: {n}\ndescription: test skill {n}\n---\n# {n}\n"

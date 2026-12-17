@@ -141,7 +141,15 @@ class HttpGatewayTests(GatewayBase):
         self.assertTrue(r.getheader("Mcp-Session-Id"))
         st, body, _ = self.post("/mcp/common", {"jsonrpc": "2.0", "method": "notifications/initialized"})
         self.assertEqual(st, 202)
-        st, body, _ = self.post("/mcp/common", {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "fake-echo", "arguments": {"text": "x"}}})
+        st, body, _ = self.post(
+            "/mcp/common",
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "fake-echo", "arguments": {"text": "x"}},
+            },
+        )
         self.assertEqual(body["result"]["content"][0]["text"], "x!")
         st, body, _ = self.post("/mcp/nope", {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
         self.assertEqual(st, 404)
@@ -149,16 +157,22 @@ class HttpGatewayTests(GatewayBase):
     def test_dns_rebinding_and_origin_are_refused(self):
         st, _, _ = self.post("/mcp/common", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"Host": "evil.example:80"})
         self.assertEqual(st, 403)
-        st, _, _ = self.post("/mcp/common", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"Origin": "https://evil.example"})
+        st, _, _ = self.post(
+            "/mcp/common", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"Origin": "https://evil.example"}
+        )
         self.assertEqual(st, 403)
-        st, _, _ = self.post("/mcp/common", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"Origin": "http://localhost:3000"})
+        st, _, _ = self.post(
+            "/mcp/common", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"Origin": "http://localhost:3000"}
+        )
         self.assertEqual(st, 200)
 
     def test_token(self):
         self.http.set_token("s3cret")
         st, _, _ = self.post("/mcp/common", {"jsonrpc": "2.0", "id": 1, "method": "ping"})
         self.assertEqual(st, 401)
-        st, _, _ = self.post("/mcp/common", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"Authorization": "Bearer s3cret"})
+        st, _, _ = self.post(
+            "/mcp/common", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"Authorization": "Bearer s3cret"}
+        )
         self.assertEqual(st, 200)
 
     def test_http_upstream_and_hybrid_pass_through(self):

@@ -2,17 +2,67 @@
 
 ## Goals
 
-1. One source of truth for skills and MCP servers across machines: an MCPHub instance.
+1. One source of truth for skills and MCP servers: the local store and `mcp.json` on one
+   machine (local mode, the default), an MCPHub instance across machines (hub mode).
 2. Projects get their own skills and MCP servers without leaking secrets into git.
 3. Never lose user work: every destructive step is backed up and rate-limited.
 4. Work with the clients people already use (30+ agents, declared in `agents.py`) through their
    native directories and config files.
 5. Zero runtime dependencies; easy for an AI agent to install and operate.
 
+## Backends: local and hub
+
+Sync code talks to a backend with the Hub API's shape (`hub.py`). `LocalHub` (`localhub.py`)
+implements it on this machine: skill content *is* the store (so store and "hub" never differ),
+membership lives in `state/local-registry.json`, groups and MCP servers in
+`~/.config/smsync/mcp.json` (MCPHub's settings format, mode 600, backed up before each change).
+The backend is `hub` when `hub_url` is set, else `local` (`backend = ...` overrides).
+
+`smsync hub connect` plans and applies the move (`hubconnect.py`): create the groups, upload or
+adopt skills (a differing hub copy needs a choice; the loser is backed up and, for the hub's
+version, recorded in history), merge publication groups, create the shared MCP servers on the hub
+and bind them, mark the rest `smsync.localOnly`. The local registry is renamed, not deleted.
+`smsync hub disconnect` copies groups, instructions, server configs (owners/admins get them in
+full) and membership back.
+
+See [local-first-design.zh-CN.md](local-first-design.zh-CN.md) for the decision log.
+
+## MCP gateway
+
+The service runs `gateway.py` at `http://127.0.0.1:<port>/mcp/<group>` (port 27027 by default,
+unassigned by IANA; a busy port is an error, not a silent switch). It speaks Streamable HTTP
+(JSON responses) to agents, and to upstreams:
+
+- stdio servers are started on first use, restarted at once if they die after running, backed
+  off only when they fail to start, and stopped when idle; server-to-client `ping` and
+  `roots/list` are answered;
+- HTTP servers get JSON or SSE handling, session ids, and re-initialization on 404.
+
+Tools are `<server>-<tool>` (MCPHub's separator) and routed by the longest matching server
+prefix; a group's tool whitelist is honoured. In hub mode the gateway is hybrid: the group's hub
+route is one more upstream (names unprefixed), plus local-only servers. Security: loopback bind,
+`Host` and `Origin` checks against DNS rebinding, optional bearer token (`local_token`). Each
+agent gets one entry without a key; `smsync mcp serve GROUP` is the stdio fallback.
+
+## Import
+
+`import skills` scans the agents' skill dirs (`agents.skill_sources()`), groups copies by name and
+digest, records every differing variant in the store's git history (a temporary index, so the
+work tree is untouched), and never picks a variant by itself: it asks in a terminal, skips
+otherwise, or follows `--prefer`. Originals are backed up and replaced by links (or removed where
+the agent already reads `~/.agents/skills`). Sources from skills.sh lock files are recorded.
+
+`import mcp` converts each agent's entry to MCPHub's format (command arrays, `env`/`environment`,
+`url`/`httpUrl`/`serverUrl`, bearer env vars to headers, `{env:X}` to `${X}`), and asks when the
+same name has different settings.
+
+Skill sources (`sources.py`) avoid the GitHub REST API: `git ls-remote` gives the commit,
+codeload's tarball gives the files.
+
 ## Model: store + views
 
-MCPHub owns two things: skill contents and **group membership** (`groupIds`). Local machines
-have no notion of groups, so smsync projects them:
+The backend owns two things: skill contents and **group membership** (`groupIds`). Skill
+directories have no notion of groups, so smsync projects them:
 
 - The **store** (`~/.local/share/smsync/store/<name>/`) holds one copy of every hub skill that
   is in at least one *subscribed* group (the union of the groups of all views). It is synced with
@@ -92,6 +142,6 @@ daemon cycles, so half-written edits are not published.
 
 ## Non-goals (for now)
 
-- Managing MCP servers themselves (use the MCPHub UI; groups decide what each project sees).
+- OAuth for upstream MCP servers in the local gateway; resources and prompts passthrough.
 - Line-level merges of skill files.
 - Windows service integration.

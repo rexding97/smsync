@@ -1,66 +1,61 @@
 # SMsync
 
-**S**kill & **M**CP **sync** — keep your AI agent skills and MCP client configs in sync across
-machines and projects, using a self-hosted [MCPHub](https://github.com/samanhappy/mcphub) as
-the source of truth.
+**S**kill & **M**CP **sync**: one place for your AI agents' skills and MCP servers. SMsync
+collects the skills and MCP servers scattered across Claude Code, Codex, Cursor, Kimi Code,
+OpenCode and 30+ other agents, de-duplicates them, sorts them into groups and keeps every agent in
+sync. It works on its own, on one machine. When you want the same setup on several machines, run
+`smsync hub connect` and a self-hosted [MCPHub](https://github.com/samanhappy/mcphub) becomes the
+shared source of truth. SMsync is MCPHub's local companion.
 
 [中文说明](README.zh-CN.md)
 
 ```
-                 MCPHub groups (membership lives on the hub)
-          common        ml          proj-a          proj-b
-            │            │            │               │
-            └────────────┴─────┬──────┴───────────────┘
-                     local store (one copy of every skill)
-                  ~/.local/share/smsync/store/<skill>/
-            ┌──────────────────┼───────────────────────────┐
-   ~/.agents/skills     proj-a/.agents/skills       proj-b/.agents/skills
-   view: [common]       view: [proj-a, ml]          view: [proj-b, ml]
-   symlinks             real copies (in git)        real copies (in git)
-
- Claude Code / Codex / Cursor / Copilot / ... ──> /mcp/<group>  (group-scoped key from $SMSYNC_MCP_TOKEN)
+            groups: common     ml      proj-a      (local, or on an MCPHub after `hub connect`)
+                       │         │         │
+                local store (one copy of every skill)   +   ~/.config/smsync/mcp.json
+              ┌────────┴──────────┬────────────┐                    │
+     ~/.agents/skills   proj-a/.agents/skills  ...          gateway (the service)
+     symlinks           real copies (in git)          http://127.0.0.1:27027/mcp/<group>
+                                                                     │
+ Claude Code / Codex / Cursor / Kimi / OpenCode / ... ── one `smsync` MCP entry each ──┘
 ```
 
-- **Hub groups become local views.** A local *store* holds one copy of every skill in the groups
-  you use; each skills directory is a *view* that shows the skills of some groups. Your personal
-  `~/.agents/skills` might show `common`, a project might show its own group plus a shared `ml`
-  group. Group membership is managed on the hub (web UI or `smsync skill groups`) and views follow.
-- **Edit anywhere.** An edit made in any view reaches the store, the hub and every other view and
-  machine that shows the skill, with a real three-way merge (local / hub / last-synced base),
-  conflict backups and a mass-deletion guard.
-- **Version history.** The store is a local git repository: every edit and every sync step is
-  committed, so `smsync history` shows who changed what and `smsync restore` rolls a skill back
-  on every machine.
-- **Per-project skills and MCP servers**: one `smsync.toml` in the repo lists the project's
-  groups. Project skills are real files in `.agents/skills`, committed with the code.
+- **Import what you already have.** `smsync import skills` finds the skills spread over
+  `~/.claude/skills`, `~/.codex/skills`, `~/.agents/skills` and the other agents' directories,
+  keeps one copy of each, and asks when two copies differ (every variant is kept in git history).
+  `smsync import mcp` moves MCP servers out of each agent's own config file into SMsync.
+- **Groups with an on/off switch.** Skills and MCP servers live in groups. Your personal
+  `~/.agents/skills` shows some groups, a project shows its own; `smsync group off` hides a group
+  and `smsync skill off` hides a skill without deleting anything.
+- **Edit anywhere.** An edit made in any view reaches the store and every other view (and, with a
+  hub, every machine), with a three-way merge, conflict backups and a mass-deletion guard.
+- **Know where a skill came from.** `smsync skill add owner/repo@skill` records the source and
+  commit; `smsync skill check` / `skill update` bring in upstream changes without silently
+  overwriting your edits. Sources recorded by the skills.sh CLI are picked up on import.
+- **One MCP entry per agent.** The background service runs a small MCP gateway. Each agent gets a
+  single `smsync` entry pointing at `http://127.0.0.1:27027/mcp/<group>`; the gateway starts the
+  group's stdio servers on demand and forwards HTTP ones. Add a server once, every agent has it.
+- **Version history.** The store is a git repository: `smsync history` and `smsync restore`.
+- **Several machines when you need them.** `smsync hub connect URL` moves your groups, skills and
+  the MCP servers you choose to share onto an MCPHub; servers that only make sense on this machine
+  stay local, and the gateway serves both (hybrid). `smsync hub disconnect` goes back.
 - **30+ agents**: Claude Code, Codex, Cursor, Copilot, Gemini CLI, Kimi Code, OpenCode, Qwen
   Code, Kiro, CodeBuddy, Trae, Qoder and more (see [Supported agents](#supported-agents)).
-- **Client configs without secrets**: writes MCP entries for each agent
-  that read a group-scoped key
-  from an environment variable, so the files are safe to commit.
-- **One key per machine, no stored password**: `smsync login` trades your password for a
-  per-machine hub key once.
 - **Runs as a user service**: systemd on Linux, launchd on macOS.
 - **Agent-friendly**: ships a skill (`skills/smsync/SKILL.md`) so an AI agent can install and
-  operate smsync for you.
+  operate SMsync for you.
 - Zero runtime dependencies, Python >= 3.11.
 
 ## Why
 
-Claude Code reads `~/.claude/skills`, Kimi Code, OpenCode and Codex read `~/.agents/skills` (plus their
-own directories), and each keeps MCP servers in its own file format. Keeping several machines
-and projects consistent by hand does not scale. MCPHub already aggregates MCP servers into
-groups and can host skills; smsync connects your local directories and clients to it.
+Claude Code reads `~/.claude/skills`, Kimi Code, OpenCode and Codex read `~/.agents/skills` (plus
+their own directories), and each agent keeps MCP servers in its own file format. Installing a skill
+or an MCP server means doing it once per agent, and copies drift apart. SMsync keeps one copy of
+each skill and one list of MCP servers, and points every agent at them.
 
-### A stopgap, by design
-
-smsync exists because agents do not yet fully support skills at the MCP level. A hub can serve
-skills, but today's agents still expect skills as files in local directories, and the support
-they do have for skills delivered through MCP is incomplete and awkward to use. smsync bridges
-that gap by mirroring hub skills into local directories.
-
-Once agents support MCP-level skills properly, the project will stop receiving updates. Existing
-releases will keep working, but no new features or fixes are planned after that point.
+With an MCPHub, the same groups reach every machine and project: the hub stores skills and MCP
+servers, SMsync mirrors the skills into local directories (today's agents still expect skills as
+files) and points the agents at the hub's MCP endpoints.
 
 ## Supported agents
 
@@ -82,12 +77,13 @@ project skill links). `smsync agents` prints the table below for your machine.
 - **Skills**: almost every agent reads the cross-agent directories `~/.agents/skills` and
   `<project>/.agents/skills`, which are smsync's views already. For the others smsync symlinks
   each skill into the agent's own directory ("linked").
-- **MCP**: entries point at `<hub>/mcp/<group>` and reference the key through `$SMSYNC_MCP_TOKEN`
+- **MCP**: entries point at the local gateway (`http://127.0.0.1:27027/mcp/<group>`, no key by
+  default), or at `<hub>/mcp/<group>` with the key referenced through `$SMSYNC_MCP_TOKEN`
   in the syntax each agent understands (`${VAR}`, `${env:VAR}`, `{env:VAR}`, `bearer_token_env_var`,
   ...). JSON and TOML files are edited in place (only smsync's own entries; other content and
   comments are kept). For YAML or TOML-array files smsync prints a snippet to paste ("snippet").
-  Agents whose MCP config cannot read the key from an environment variable get no MCP entry:
-  smsync never writes the key into a file.
+  When a key is needed, agents whose MCP config cannot read it from an environment variable get no
+  MCP entry: smsync never writes the key into a file.
 
 | Agent | Key | Skills | MCP (user) | MCP (project) | Notes |
 | --- | --- | --- | --- | --- | --- |
@@ -157,25 +153,76 @@ and set smsync up for me."*
 ## Quick start
 
 ```bash
-smsync init --hub https://mcphub.example.com   # ~/.config/smsync/config.toml
-smsync login                                   # creates a per-machine hub key; password is not stored
-smsync group create common                     # if it does not exist yet (skillsDelivery=off)
-smsync sync --dry-run                          # see what would happen
-smsync sync
-smsync service install                         # keep syncing in the background
-smsync skill install                           # optional: add the smsync skill for your agents
+smsync init                                    # local mode: ~/.config/smsync/config.toml
+smsync import skills --dry-run                 # what would be collected, and which copies differ
+smsync import skills                           # one copy of each skill, in group `common`
+smsync import mcp                              # MCP servers out of each agent's config
+smsync sync                                    # update every view
+smsync service install                         # sync + MCP gateway in the background
+smsync clients write --user                    # one `smsync` MCP entry per agent (asks first)
+smsync skill install                           # optional: the smsync skill for your agents
 ```
 
-### MCP access for clients
+### Skills
 
-The MCP key is scoped to exactly the groups your views use (least privilege). After the first
-`smsync key ensure`, `smsync sync` and the service keep that scope in line with your
-configuration: adding a project widens it, removing one narrows it.
+```bash
+smsync skill add anthropics/skills@skill-creator   # or a skills.sh / GitHub URL; --group G
+smsync skill list                              # groups, views, off=, source=
+smsync skill check                             # newer upstream commits?
+smsync skill update [NAME] [--force]           # local edits are never overwritten silently
+smsync skill off NAME [--project]              # hide in a view, keep it in the store
+smsync group create ml && smsync skill groups NAME --add ml
+smsync group off ml                            # hide a whole group in the personal view
+```
+
+### MCP servers and the gateway
+
+```bash
+smsync mcp add fetch -- uvx mcp-server-fetch   # stdio server, in the first group
+smsync mcp add docs --url https://example.com/mcp --group ml
+smsync mcp list                                # servers and their groups
+smsync mcp tools common                        # start a group's servers, list their tools
+smsync group bind ml fetch                     # a server can be in several groups
+```
+
+Servers live in `~/.config/smsync/mcp.json` (mode 600, same shape as MCPHub's settings, backed up
+before every change; `${VAR}` is expanded from the environment). The service serves group `G` at
+`http://127.0.0.1:27027/mcp/G`. The gateway only listens on 127.0.0.1, checks `Host`/`Origin`
+headers, and needs no token unless you set `local_token = true` under `[mcp]`. Change the port
+with `port = ...`; SMsync refuses to start on a busy port rather than picking another one.
+Agents that should not depend on the service can use `smsync mcp serve GROUP` (stdio) instead.
+
+### Several machines: connect an MCPHub
+
+```bash
+smsync hub connect https://mcphub.example.com --dry-run   # what would move
+smsync hub connect https://mcphub.example.com             # asks for the password once
+```
+
+`hub connect` logs in (a per-machine key; the password is not stored), creates your groups on the
+hub, uploads your skills (where the hub already has a different version it asks, or use
+`--prefer local|hub`; the losing copy is backed up), and asks which MCP servers to share. By default
+HTTP servers are shared and stdio servers stay on this machine (`--share NAME`, `--keep-local
+NAME`, `--share-all`). Afterwards the gateway is **hybrid**: each group's hub servers plus the ones
+kept local, behind the same `smsync` entry. Skill edits keep a revision history on the hub too
+(`smsync history NAME --hub`, `smsync restore NAME REV --hub`).
+
+On the next machine: `smsync init --hub URL && smsync login && smsync sync`.
+
+`smsync hub disconnect [--revoke]` copies the groups, skills and servers this machine uses back
+to local mode.
+
+### MCP access through the hub (without the local gateway)
+
+If you prefer the agents to talk to the hub directly, turn the local gateway off (`gateway =
+false` under `[mcp]`). The MCP key is then scoped to exactly the groups your views use; after the
+first `smsync key ensure`, `smsync sync` and the service keep that scope in line with your
+configuration.
 
 ```bash
 smsync key ensure                              # group-scoped key -> ~/.config/smsync/env (mode 600)
 echo 'eval "$(smsync env)"' >> ~/.bashrc       # exports $SMSYNC_MCP_TOKEN in new shells
-smsync clients write --user                    # optional: user-level entries for all three clients
+smsync clients write --user                    # user-level entries pointing at the hub
 ```
 
 ### A project
@@ -184,9 +231,8 @@ smsync clients write --user                    # optional: user-level entries fo
 cd my-project
 smsync project init --group my-project --group ml   # smsync.toml (groups = ["my-project", "ml"])
                                                      # creates my-project, registers the project
-smsync key ensure                              # optional: the service widens the key on its own
 smsync clients write --project                 # .mcp.json, .kimi-code/mcp.json, opencode.json,
-                                               # .codex/config.toml
+                                               # .codex/config.toml (entries only, no secrets)
 smsync sync --project
 git add smsync.toml .agents .claude .mcp.json .kimi-code/mcp.json opencode.json .codex/config.toml
 ```
@@ -194,42 +240,35 @@ git add smsync.toml .agents .claude .mcp.json .kimi-code/mcp.json opencode.json 
 Codex reads a project's `.codex/config.toml` only once the project is trusted (Codex asks on the
 first run in it).
 
-Teammates / other machines: clone, then `smsync project add && smsync key ensure`.
+Other machines: clone, then `smsync project add` (with a hub, also `smsync key ensure`).
 
-Give a project MCP servers and tool whitelists from the CLI (or the MCPHub web UI):
+Give a project MCP servers and tool whitelists:
 
 ```bash
-smsync group list                              # groups with servers, tool counts and skillsDelivery
+smsync group list                              # groups with servers and skill counts
 smsync group bind my-project siyuan            # bind a server (tools=all)
 smsync group bind my-project siyuan --tools search,document,block
 smsync group unbind my-project siyuan
 ```
 
-Groups created by smsync start with `skillsDelivery = "off"` (skills sync as files). Groups are
-shared: binding a server or narrowing its tools affects every view, machine and agent that uses
-that group.
-
-Import a skill from GitHub or skills.sh and publish it to a group:
-
-```bash
-smsync skill add owner/repo@skill --group common   # or a skills.sh / GitHub directory URL
-```
-
-The hub fetches the repo at a pinned commit and validates `SKILL.md`; smsync also checks the
-skill name and that every file is text (binary files are refused unless `--allow-binary`).
+Groups are shared: binding a server or narrowing its tools affects every view, agent (and, with a
+hub, machine) that uses that group. On a hub, groups created by SMsync start with
+`skillsDelivery = "off"` (skills sync as files).
 
 ## How it works
 
 ### Store and views
 
-Every cycle runs three phases:
+In local mode the store is the source of truth and group membership lives in
+`~/.local/share/smsync/state/local-registry.json` (groups and servers in `mcp.json`). With a hub,
+the hub owns membership and the store is synced with it. Every cycle runs three phases:
 
 1. **Views -> store.** Edits made in a view reach the store (link views edit the store directly;
    copy views are compared with their own base). A new skill directory in a view becomes a store
    skill and is published to the view's **primary group** (its first group). A skill deleted in a
    view is removed from the primary group if it came from there; a skill that comes only from a
    shared group is restored (add it to `exclude` to hide it in that view).
-2. **Store <-> hub**, three-way per skill: store files (S), the hub skill if it is in one of your
+2. **Store <-> hub** (hub mode only), three-way per skill: store files (S), the hub skill if it is in one of your
    groups (H), and the base after the last sync (B).
 3. **Store -> views.** Each view shows exactly the store skills that are in its groups:
    symlinks for `link` views (default for the personal view), real files for `copy` views
@@ -262,7 +301,7 @@ Every cycle runs three phases:
 
 ### Changing groups
 
-Membership is owned by MCPHub. Change it in the web UI, or:
+Membership is owned by SMsync locally, or by MCPHub once connected (then the web UI works too):
 
 ```bash
 smsync skill list                                  # skills, their groups, the views showing them
@@ -275,7 +314,7 @@ smsync skill groups data-pipeline --remove common  # gone from views that only s
 `~/.config/smsync/config.toml` (created by `smsync init`):
 
 ```toml
-hub_url = "https://mcphub.example.com"
+# hub_url = "https://mcphub.example.com"   # set by `smsync hub connect`; absent = local mode
 interval = 20
 max_delete = 2
 history = true                      # keep the store in git (needs git)
@@ -286,6 +325,7 @@ agents = "auto"                     # detected agents, or a list; see Supported 
 [global]                            # the personal view
 dir = "~/.agents/skills"
 groups = ["common"]                 # new skills go to the first group
+# disabled_groups = []              # in the store but hidden here (`smsync group off`)
 mode = "sync"                       # sync | pull | off
 materialize = "link"                # link (symlinks into the store) | copy
 # claude_links = "~/.claude/skills" # "" disables Claude Code's links
@@ -294,8 +334,20 @@ exclude = []
 # instructions = "~/notes/agent-instructions.md"   # pushed to the first group's MCP instructions
 
 [mcp]
-env_var = "SMSYNC_MCP_TOKEN"
-server_name = "smsync"
+env_var = "SMSYNC_MCP_TOKEN"        # hub key (or local_token) for clients
+server_name = "smsync"              # entry name in the agents' MCP configs
+gateway = true                      # serve groups at http://127.0.0.1:<port>/mcp/<group>
+port = 27027
+# local_token = false               # require $SMSYNC_MCP_TOKEN on the local gateway too
+```
+
+`~/.config/smsync/mcp.json` holds MCP servers and groups in MCPHub's format:
+
+```json
+{"mcpServers": {"fetch": {"command": "uvx", "args": ["mcp-server-fetch"]},
+                "docs": {"type": "streamable-http", "url": "https://example.com/mcp",
+                         "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"}}},
+ "groups": [{"id": "...", "name": "common", "servers": [{"name": "fetch", "tools": "all"}]}]}
 ```
 
 `<project>/smsync.toml` (commit it):
@@ -323,22 +375,27 @@ Credentials live in `~/.config/smsync/credentials.json` (mode 600). Environment 
 
 | Command | Purpose |
 | --- | --- |
-| `init`, `login`, `logout` | connect / disconnect this machine |
+| `init [--hub URL]` | create the config (local mode by default) |
+| `import skills [--from DIR] [--prefer P] [--dry-run]` | collect skills from the agents' dirs, de-duplicate |
+| `import mcp [--group G] [--clients ...] [--keep] [--dry-run]` | move MCP servers out of the agents' configs |
 | `sync [--dry-run] [--project] [--global-only] [--max-delete N] [--force-upload NAME]` | one sync cycle |
-| `daemon`, `service install/uninstall/status` | background sync |
+| `daemon`, `service install/uninstall/status` | background sync and the MCP gateway |
 | `project init/add/remove/list` | per-project sync |
-| `group list/create/bind/unbind` | MCPHub groups, their servers and tool whitelists |
-| `key ensure`, `env` | group-scoped MCP key for AI clients (kept in scope automatically) |
+| `group list/create/delete/bind/unbind`, `group off/on [--project]` | groups, their servers and tool whitelists; hide a group in a view |
+| `skill add SPEC [--group G]`, `skill check/update/source` | add from GitHub/skills.sh, follow upstream |
+| `skill list`, `skill groups NAME --add G --remove G`, `skill off/on NAME` | inspect, change groups, hide in a view |
+| `skill install` | install the bundled smsync skill |
+| `mcp list/add/remove/tools`, `mcp serve GROUP` | MCP servers behind the gateway; stdio gateway |
 | `agents [--detect]` | supported agents, their skill dirs and MCP files; which are installed here |
 | `clients write [--project] [--user] [--clients ...] [--dry-run] [--yes]` | write MCP client configs (asks first) |
-| `skill add OWNER/REPO[@SKILL] [--group G]`, `skill list`, `skill groups NAME --add G --remove G` | import a skill from GitHub/skills.sh; inspect / change group membership |
-| `skill install` | install the bundled smsync skill |
-| `history [NAME] [-p] [-n N]`, `restore NAME REV` | version history of the store, roll a skill back |
+| `hub connect URL`, `hub disconnect [--revoke]` | move to an MCPHub (several machines) and back |
+| `login`, `logout`, `key ensure`, `env` | hub key for this machine; group-scoped MCP key for clients |
+| `history [NAME] [-p] [-n N] [--hub]`, `restore NAME REV [--hub]` | version history, roll a skill back |
 | `status`, `doctor` | inspect and diagnose |
 
 ## Limitations
 
-- smsync uses the management API that MCPHub's own web UI uses. It is not a versioned public
+- With a hub, SMsync uses the management API that MCPHub's own web UI uses. It is not a versioned public
   API; tested against MCPHub as of 2026-12. Please open an issue if a newer MCPHub breaks it.
 - The hub does not serve the content of binary files over that API. smsync uploads them, but
   cannot download them; it warns, and refuses uploads that would delete them on the hub.
@@ -348,6 +405,10 @@ Credentials live in `~/.config/smsync/credentials.json` (mode 600). Environment 
 - Skills are keyed by name in the store: two different hub skills with the same name in your
   groups are skipped with a warning.
 - MCP client entries: one per group (`smsync` for the first group, `smsync-<group>` for the others).
+- The local gateway serves tools only (resources and prompts lists are empty), names them
+  `<server>-<tool>` like MCPHub, and does not do OAuth for upstream servers: put tokens in
+  `headers`/`env` (with `${VAR}`).
+- `import mcp` reads JSON and TOML configs; YAML configs (e.g. Goose) are listed, not imported.
 
 ## Development
 

@@ -157,6 +157,8 @@ class History:
                     mode = "100755" if files[rel].startswith(b"#!") else "100644"
                     g("update-index", "--add", "--cacheinfo", f"{mode},{blob},{name}/{rel}")
                 tree = g("write-tree")
+                if has_head and tree == g("rev-parse", "HEAD^{tree}"):
+                    return g("rev-parse", "--short", "HEAD")  # that exact content is already there
                 args = ["commit-tree", tree, "-m", f"{subject}\n\nhost: {host()}"]
                 if has_head:
                     args[2:2] = ["-p", "HEAD"]

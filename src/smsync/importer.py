@@ -32,6 +32,7 @@ from .localfs import SkillDir, frontmatter_name, valid_name
 from .sources import Sources, digests, from_skills_cli_lock, skills_cli_locks
 from .util import data_dir, digest_map, log, warn
 
+
 def _agents_skills() -> Path:
     return Path("~/.agents/skills").expanduser()
 
@@ -108,7 +109,17 @@ def scan(view: View, store_dir: Path, exclude_files: list[str], extra: list[Path
                 warn(f"{p}: SKILL.md 'name' differs from the directory name; skipped")
                 continue
             rels = sd.files(name)
-            add(name, Copy(label, p, sd.read_all(name, rels), _mtime(p, rels), "agent", reads_view and view.dir == _agents_skills()))
+            add(
+                name,
+                Copy(
+                    label,
+                    p,
+                    sd.read_all(name, rels),
+                    _mtime(p, rels),
+                    "agent",
+                    reads_view and view.dir == _agents_skills(),
+                ),
+            )
     # unmanaged real directories in the view itself (the next sync would publish them as they are)
     vd = SkillDir(view.dir, exclude_files)
     for name in vd.names():
@@ -120,7 +131,9 @@ def scan(view: View, store_dir: Path, exclude_files: list[str], extra: list[Path
     for name in list(items):
         if name in store.names():
             rels = store.files(name)
-            items[name].copies.insert(0, Copy("store", store.path(name), store.read_all(name, rels), _mtime(store.path(name), rels), "store"))
+            items[name].copies.insert(
+                0, Copy("store", store.path(name), store.read_all(name, rels), _mtime(store.path(name), rels), "store")
+            )
     for it in items.values():
         if not valid_name(it.name):
             it.skip = "invalid name"
@@ -151,7 +164,9 @@ def choose(it: Item, prefer: str | None, interactive: bool) -> None:
         c = group[0]
         others = set(c.files) ^ base
         changed = [r for r in c.files if r in variants[0][0].files and c.files[r] != variants[0][0].files[r]]
-        diff = f"{len(c.files)} files" + (f", differs in {', '.join(sorted(set(changed) | others)[:4])}" if i > 1 else "")
+        diff = f"{len(c.files)} files" + (
+            f", differs in {', '.join(sorted(set(changed) | others)[:4])}" if i > 1 else ""
+        )
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(c.mtime)) if c.mtime else "?"
         where = ", ".join(f"{x.label} ({_short(x.path)})" for x in group)
         print(f"  {i}) {where}\n     modified {when}; {diff}")
@@ -181,7 +196,11 @@ def describe(items: dict[str, Item]) -> list[str]:
             lines.append(f"  dedupe   {name:28} same as the store copy; replacing {srcs}")
         elif it.chosen:
             what = "update" if any(c.kind == "store" for c in it.copies) else "new"
-            extra = f" (kept {it.chosen.label}, {len(it.variants()) - 1} other version(s) go to history)" if it.conflict else ""
+            extra = (
+                f" (kept {it.chosen.label}, {len(it.variants()) - 1} other version(s) go to history)"
+                if it.conflict
+                else ""
+            )
             lines.append(f"  {what:8} {name:28} from {srcs}{extra}")
     return lines
 

@@ -177,7 +177,7 @@ class UserConfig:
 
     @property
     def backend(self) -> str:
-        """"local" (no hub: everything on this machine) or "hub" (an MCPHub instance)."""
+        """ "local" (no hub: everything on this machine) or "hub" (an MCPHub instance)."""
         return self.backend_setting or ("hub" if self.hub_url else "local")
 
     @property

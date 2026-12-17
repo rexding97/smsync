@@ -5,13 +5,13 @@ build-backend = "hatchling.build"
 [project]
 name = "smsync"
 dynamic = ["version"]
-description = "Skill & MCP sync: keep agent skills and MCP client configs in sync across machines and projects through an MCPHub instance."
+description = "SMsync: one place for your AI agents' skills and MCP servers - import, dedupe, groups, two-way sync and one local MCP gateway; connect an MCPHub to share them across machines."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 authors = [{ name = "RexDing" }]
-keywords = ["mcp", "mcphub", "agent-skills", "claude-code", "kimi", "opencode", "codex", "cursor", "copilot", "gemini", "qwen", "sync"]
+keywords = ["mcp", "mcphub", "agent-skills", "claude-code", "kimi", "opencode", "codex", "cursor", "copilot", "gemini", "qwen", "sync", "mcp-gateway", "skills"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Environment :: Console",

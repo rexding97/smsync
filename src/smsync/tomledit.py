@@ -58,9 +58,7 @@ def set_list(path: Path, table: str | None, key: str, values: list[str]) -> None
         m = key_re.match(line.rstrip("\r\n"))
         rest = m.group(2)
         if rest.lstrip().startswith("[") and "]" not in rest:
-            raise SmsyncError(
-                f"{path}: `{key}` is a multi-line array; set it by hand to {key} = {new_value}"
-            )
+            raise SmsyncError(f"{path}: `{key}` is a multi-line array; set it by hand to {key} = {new_value}")
         # keep a trailing comment
         comment = ""
         close = rest.find("]")
@@ -84,6 +82,37 @@ def set_list(path: Path, table: str | None, key: str, values: list[str]) -> None
     box = doc.get(table, {}) if table else doc
     if box.get(key) != values:
         raise SmsyncError(f"{path}: could not set `{key}`; set it by hand to {key} = {new_value}")
+    atomic_write(path, out.encode("utf-8"))
+
+
+def set_scalar(path: Path, key: str, value: str | None) -> None:
+    """Set (or with None comment out) a top-level `key = "value"`, before the first table."""
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    key_re = re.compile(rf"^\s*{re.escape(key)}\s*=")
+    first_table = next((i for i, ln in enumerate(lines) if _table_of(ln) is not None), len(lines))
+    hit = next((i for i in range(first_table) if key_re.match(lines[i])), None)
+    new = None if value is None else f"{key} = {json.dumps(value)}\n"
+    if hit is not None:
+        if new is None:
+            lines[hit] = "# " + lines[hit]
+        else:
+            lines[hit] = new
+    elif new is not None:
+        # after the last top-level line that is not blank (keeps leading comments on top)
+        j = first_table
+        while j > 0 and not lines[j - 1].strip():
+            j -= 1
+        if j > 0 and not lines[j - 1].endswith("\n"):
+            lines[j - 1] += "\n"
+        lines.insert(j, new)
+    out = "".join(lines)
+    try:
+        doc = tomllib.loads(out)
+    except tomllib.TOMLDecodeError as e:
+        raise SmsyncError(f"{path}: setting `{key}` would break the file ({e}); change it by hand") from None
+    if doc.get(key) != value:
+        raise SmsyncError(f"{path}: could not set `{key}`; set it by hand")
     atomic_write(path, out.encode("utf-8"))
 
 

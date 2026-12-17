@@ -116,9 +116,7 @@ class McpConfig:
 
     def add_server(self, name: str, cfg: dict, replace: bool = False) -> str:
         if not valid_server_name(name):
-            raise SmsyncError(
-                f"invalid server name {name!r}: use letters, digits, '_', '.' and '-'"
-            )
+            raise SmsyncError(f"invalid server name {name!r}: use letters, digits, '_', '.' and '-'")
         if server_kind(cfg) == "unknown":
             raise SmsyncError(f"server {name!r} needs a 'command' (stdio) or a 'url' (http/sse)")
         if name in self.servers:

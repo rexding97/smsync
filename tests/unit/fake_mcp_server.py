@@ -5,7 +5,11 @@ import os
 import sys
 
 TOOLS = [
-    {"name": "echo", "description": "echo text", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}},
+    {
+        "name": "echo",
+        "description": "echo text",
+        "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
+    },
     {"name": "add", "description": "add numbers", "inputSchema": {"type": "object"}},
     {"name": "crash", "description": "exit", "inputSchema": {"type": "object"}},
 ]
@@ -22,7 +26,17 @@ for line in sys.stdin:
     if mid is None:
         continue
     if method == "initialize":
-        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": msg["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "1"}}})
+        send(
+            {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "protocolVersion": msg["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "fake", "version": "1"},
+                },
+            }
+        )
     elif method == "tools/list":
         send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
     elif method == "tools/call":
@@ -31,7 +45,13 @@ for line in sys.stdin:
             text = args.get("text", "") + os.environ.get("FAKE_SUFFIX", "")
             send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": text}]}})
         elif name == "add":
-            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": str(args["a"] + args["b"])}]}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {"content": [{"type": "text", "text": str(args["a"] + args["b"])}]},
+                }
+            )
         elif name == "crash":
             sys.exit(3)
         else:

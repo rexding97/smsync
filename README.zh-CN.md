@@ -1,42 +1,36 @@
 # SMsync
 
-**S**kill & **M**CP **sync**：以自建的 [MCPHub](https://github.com/samanhappy/mcphub) 为中心，
-在多台电脑、多个项目之间同步 AI Agent 的 skill 和 MCP 客户端配置。
+**S**kill & **M**CP **sync**：AI Agent 的本地 skill 与 MCP 管家。把散落在 Claude Code、Codex、Cursor、
+Kimi Code、OpenCode 等 30 多个 Agent 里的 skill 和 MCP server 收拢到一处，去重、分组、开关，
+并让所有 Agent 保持同步。单机即可独立使用；需要多台电脑共享时，执行 `smsync hub connect` 连上自建的
+[MCPHub](https://github.com/samanhappy/mcphub)，由它作为多设备的统一来源。SMsync 是 MCPHub 的本地伴侣。
 
 [English](README.md)
 
 ```
-                 MCPHub 分组（分组归属以 Hub 为准）
-          common        ml          proj-a          proj-b
-            │            │            │               │
-            └────────────┴─────┬──────┴───────────────┘
-                  本地中央仓库（每个 skill 只存一份）
-                  ~/.local/share/smsync/store/<skill>/
-            ┌──────────────────┼───────────────────────────┐
-   ~/.agents/skills     proj-a/.agents/skills       proj-b/.agents/skills
-   视图：[common]       视图：[proj-a, ml]           视图：[proj-b, ml]
-   软链接               真实副本（提交到 git）       真实副本（提交到 git）
-
- Claude Code / Codex / Cursor / Copilot / ... ──> /mcp/<分组>（从 $SMSYNC_MCP_TOKEN 读取分组级 key）
+          分组：common     ml      proj-a      （本地；`hub connect` 之后在 MCPHub 上）
+                   │         │         │
+          本地中央仓库（每个 skill 只存一份）    +    ~/.config/smsync/mcp.json
+          ┌────────┴──────────┬────────────┐                   │
+  ~/.agents/skills   proj-a/.agents/skills  ...         网关（后台服务）
+  软链接             真实副本（提交到 git）       http://127.0.0.1:27027/mcp/<分组>
+                                                                │
+ Claude Code / Codex / Cursor / Kimi / OpenCode / ... ── 每个 Agent 一个 `smsync` 条目 ──┘
 ```
 
 ## 特性
 
-- **Hub 分组投影成本地视图**：本地有一个中央仓库，存放你用到的所有分组里的 skill，每个只存一份；每个 skill 目录都是一个“视图”，显示若干分组的 skill。比如个人目录 `~/.agents/skills` 显示 `common`，某个项目显示自己的分组再加一个共享的 `ml` 分组。分组归属在 Hub 上管理（网页或 `smsync skill groups`），各视图自动跟随。
-- **在哪改都行**：在任何一个视图里改 skill，都会同步到中央仓库、Hub，以及所有显示这个 skill 的视图和电脑。三方比对（本地 / Hub / 上次同步基线），冲突自动备份，防批量误删。
-- **按项目管理 skill 和 MCP**：项目根目录一个 `smsync.toml` 列出项目用的分组；项目 skill 以真实文件放在 `.agents/skills`，随代码提交。
+- **导入已有的一切**：`smsync import skills` 扫描 `~/.claude/skills`、`~/.codex/skills`、`~/.agents/skills` 等各 Agent 目录，同名 skill 只保留一份，内容不同时询问你选哪份（所有版本都留在 git 历史里）。`smsync import mcp` 把各 Agent 配置文件里的 MCP server 迁到 SMsync。
+- **分组 + 开关**：skill 和 MCP server 都按分组管理。个人目录 `~/.agents/skills` 显示某些分组，项目显示自己的分组；`smsync group off` 隐藏整个分组，`smsync skill off` 隐藏单个 skill，都不删除。
+- **在哪改都行**：在任何视图里改 skill，都会同步到中央仓库和其他视图（连了 Hub 还会同步到其他电脑）。三方比对，冲突自动备份，防批量误删。
+- **来源追踪与更新**：`smsync skill add owner/repo@skill` 记录来源和 commit；`smsync skill check` / `skill update` 拉取上游更新，不会悄悄覆盖你的本地修改。导入时会识别 skills.sh CLI 记录的来源。
+- **每个 Agent 只需一个 MCP 条目**：后台服务内置一个轻量 MCP 网关，每个 Agent 只配一个 `smsync` 条目，指向 `http://127.0.0.1:27027/mcp/<分组>`；stdio server 按需启动，HTTP server 直接转发。加一次 server，所有 Agent 都能用。
+- **版本历史**：中央仓库是一个 git 仓库，`smsync history` 查看，`smsync restore` 回滚。
+- **需要时再多设备**：`smsync hub connect URL` 把分组、skill 和你选择共享的 MCP server 迁到 MCPHub；只适合本机的 server 留在本地，网关同时提供两者（混合模式）。`smsync hub disconnect` 可随时回到本地模式。
 - **支持 30 多个 Agent**：Claude Code、Codex、Cursor、Copilot、Gemini CLI、Kimi Code、OpenCode、Qwen Code、Kiro、CodeBuddy、Trae、Qoder 等，见[支持的 Agent](#支持的-agent)。
-- **客户端配置不含密钥**：为每个 Agent 生成指向分组的 MCP 配置，key 从环境变量读取，文件可以放心提交。
-- **每台电脑一个 key，不保存密码**：`smsync login` 用一次密码换取本机专用的 Hub key。
 - **后台服务**：Linux 用 systemd，macOS 用 launchd。
 - **对 Agent 友好**：自带 skill（`skills/smsync/SKILL.md`），让 AI 照着就能帮你装好、用好。
 - 零运行时依赖，Python ≥ 3.11。
-
-## 项目定位：过渡方案
-
-写 smsync 是因为目前各 Agent 对 MCP 级别的 skill 支持还不完善：Hub 虽然能托管 skill，但 Agent 仍然主要从本地目录读取 skill，通过 MCP 下发 skill 的支持既不完整，用起来也有不少瑕疵。smsync 把 Hub 上的 skill 同步到本地目录，补上这个缺口。
-
-等 Agent 对 MCP 级别的 skill 支持完善后，本项目即停止更新。已发布的版本仍可继续使用，但之后不再开发新功能，也不再修复问题。
 
 ## 支持的 Agent
 
@@ -48,7 +42,7 @@ smsync 会自动检测本机装了哪些 Agent，依据是 `PATH` 里的命令�
 检测可能漏掉（比如没装命令的 IDE），也可能检测到你已经不用的。这时可以自己列，或在检测结果上追加：`agents = ["auto", "trae"]`、`agents = ["claude", "codex"]`。项目在 `smsync.toml` 的 `[clients]` 下列出用到的 Agent（决定项目 MCP 配置和项目 skill 链接）。`smsync agents` 会打印下表在本机对应的路径。
 
 - **Skill**：绝大多数 Agent 都读跨 Agent 通用目录 `~/.agents/skills` 和 `<项目>/.agents/skills`，这正是 smsync 的视图目录，不用额外处理；其余 Agent，smsync 会把每个 skill 软链接到它自己的目录（表中“链接”）。
-- **MCP**：配置指向 `<hub>/mcp/<分组>`，key 一律通过 `$SMSYNC_MCP_TOKEN` 按各 Agent 自己的语法引用（`${VAR}`、`${env:VAR}`、`{env:VAR}`、`bearer_token_env_var` 等）。JSON、TOML 文件直接修改（只改 smsync 自己的条目，其他内容和注释保留）；YAML 或 TOML 数组格式的文件，smsync 打印一段配置让你粘贴（表中“片段”）。MCP 配置无法从环境变量读取 key 的 Agent 不写 MCP：smsync 绝不把 key 写进文件。
+- **MCP**：配置指向本地网关 `http://127.0.0.1:27027/mcp/<分组>`（默认无需 key），或指向 `<hub>/mcp/<分组>`，key 一律通过 `$SMSYNC_MCP_TOKEN` 按各 Agent 自己的语法引用（`${VAR}`、`${env:VAR}`、`{env:VAR}`、`bearer_token_env_var` 等）。JSON、TOML 文件直接修改（只改 smsync 自己的条目，其他内容和注释保留）；YAML 或 TOML 数组格式的文件，smsync 打印一段配置让你粘贴（表中“片段”）。需要 key 时，MCP 配置无法从环境变量读取 key 的 Agent 不写 MCP：smsync 绝不把 key 写进文件。
 
 | Agent | 名称 | Skill | MCP（用户级） | MCP（项目级） | 说明 |
 | --- | --- | --- | --- | --- | --- |
@@ -107,67 +101,89 @@ uv tool install git+https://github.com/rexding97/smsync   # 最新开发版
 ## 快速开始
 
 ```bash
-smsync init --hub https://mcphub.example.com   # 生成 ~/.config/smsync/config.toml
-smsync login                                   # 创建本机 Hub key，不保存密码
-smsync group create common                     # 分组不存在时（默认 skillsDelivery=off）
-smsync sync --dry-run                          # 先看计划
-smsync sync
-smsync service install                         # 后台常驻
+smsync init                                    # 本地模式，生成 ~/.config/smsync/config.toml
+smsync import skills --dry-run                 # 先看会收拢哪些 skill、哪些有冲突
+smsync import skills                           # 每个 skill 只留一份，放进 common 分组
+smsync import mcp                              # 把各 Agent 配置里的 MCP server 迁过来
+smsync sync                                    # 更新所有视图
+smsync service install                         # 后台同步 + MCP 网关
+smsync clients write --user                    # 每个 Agent 写一个 `smsync` MCP 条目（先询问）
 smsync skill install                           # 可选：安装 smsync 自己的 skill
 ```
 
-客户端访问 MCP（key 只授权你的视图用到的分组；首次 `key ensure` 之后，注册或移除项目时，后台服务会自动扩大或收窄授权）：
+### Skill
 
 ```bash
-smsync key ensure                              # 分组级 key -> ~/.config/smsync/env（600）
-echo 'eval "$(smsync env)"' >> ~/.bashrc
-smsync clients write --user                    # 可选：写入三个客户端的用户级配置
+smsync skill add anthropics/skills@skill-creator   # 也可给 skills.sh / GitHub URL；--group G
+smsync skill list                              # 分组、视图、off=、source=
+smsync skill check                             # 上游有没有新 commit
+smsync skill update [NAME] [--force]           # 本地改过的不会被悄悄覆盖
+smsync skill off NAME [--project]              # 在视图里隐藏，仓库里保留
+smsync group create ml && smsync skill groups NAME --add ml
+smsync group off ml                            # 在个人视图里隐藏整个分组
 ```
 
-接入一个项目：
+### MCP server 与网关
+
+```bash
+smsync mcp add fetch -- uvx mcp-server-fetch   # stdio server，放进第一个分组
+smsync mcp add docs --url https://example.com/mcp --group ml
+smsync mcp list
+smsync mcp tools common                        # 启动分组的 server 并列出工具
+smsync group bind ml fetch                     # 一个 server 可以属于多个分组
+smsync group bind ml fetch --tools fetch       # 工具白名单
+```
+
+server 存在 `~/.config/smsync/mcp.json`（权限 600，格式与 MCPHub 一致，每次修改前备份；`${VAR}` 从环境变量展开）。
+后台服务在 `http://127.0.0.1:27027/mcp/<分组>` 提供各分组。网关只监听 127.0.0.1，校验 `Host`/`Origin`，
+默认不需要 token（`[mcp]` 下设 `local_token = true` 可开启）。端口用 `port = ...` 修改；端口被占用时直接报错，不会自动换端口。
+不想依赖后台服务的 Agent 可以用 `smsync mcp serve 分组`（stdio）。
+
+### 多台电脑：连接 MCPHub
+
+```bash
+smsync hub connect https://mcphub.example.com --dry-run   # 先看会迁移什么
+smsync hub connect https://mcphub.example.com             # 只问一次密码
+```
+
+`hub connect` 会登录（创建本机专用 key，不保存密码）、在 Hub 上创建分组、上传 skill（Hub 上已有不同版本时询问，或用
+`--prefer local|hub`，落选的版本会备份），并询问哪些 MCP server 要共享。默认 HTTP server 共享、stdio server 留在本机
+（`--share NAME`、`--keep-local NAME`、`--share-all`）。之后网关进入**混合模式**：同一个 `smsync` 条目里既有分组在 Hub 上的
+server，也有留在本机的 server。Hub 上的 skill 修改也有版本历史（`smsync history NAME --hub`、`smsync restore NAME REV --hub`）。
+
+其他电脑：`smsync init --hub URL && smsync login && smsync sync`。
+
+`smsync hub disconnect [--revoke]` 把本机用到的分组、skill 和 server 复制回本地模式。
+
+如果希望 Agent 直接连 Hub、不经过本地网关：在 `[mcp]` 下设 `gateway = false`，再执行
+`smsync key ensure`（分组级 key 写入 `~/.config/smsync/env`）、`echo 'eval "$(smsync env)"' >> ~/.bashrc`、`smsync clients write --user`。
+
+### 接入一个项目
 
 ```bash
 cd my-project
 smsync project init --group my-project --group ml   # groups = ["my-project", "ml"]
-smsync key ensure
-smsync clients write --project
+smsync clients write --project                 # 只写条目，不含密钥
 smsync sync --project
 git add smsync.toml .agents .claude .mcp.json .kimi-code/mcp.json opencode.json .codex/config.toml
 ```
 
 Codex 只有在项目被信任后才读取项目里的 `.codex/config.toml`（第一次在项目里运行 Codex 时会询问）。
 
-其他电脑 clone 之后执行 `smsync project add && smsync key ensure` 即可。
+其他电脑 clone 之后执行 `smsync project add`（连了 Hub 的再加 `smsync key ensure`）。
 
-给项目的分组绑定 MCP server / 配工具白名单，现在不用开网页：
-
-```bash
-smsync group list                              # 分组、server、工具数、skillsDelivery
-smsync group bind my-project siyuan            # 绑定 server（tools=all）
-smsync group bind my-project siyuan --tools search,document,block
-smsync group unbind my-project siyuan
-```
-
-smsync 创建的分组默认 `skillsDelivery = "off"`（skill 以文件方式同步）。分组是共享的：绑定 server
-或收紧工具白名单会影响所有使用该分组的视图、机器和 Agent。
-
-从 GitHub 或 skills.sh 导入 skill 并发布到指定分组：
-
-```bash
-smsync skill add owner/repo@skill --group common   # 也可以直接给 skills.sh 或 GitHub 目录 URL
-```
-
-Hub 会按固定 commit 拉取并校验 `SKILL.md`；smsync 再校验 skill 名称与所有文件是否为文本
-（含二进制文件默认拒绝，加 `--allow-binary` 才继续）。
+分组是共享的：绑定 server 或收紧工具白名单会影响所有使用该分组的视图、Agent（连了 Hub 还有其他电脑）。
+在 Hub 上，SMsync 创建的分组默认 `skillsDelivery = "off"`（skill 以文件方式同步）。
 
 ## 工作方式
 
-每一轮同步分三步：
+本地模式下中央仓库就是唯一来源，分组归属记录在 `~/.local/share/smsync/state/local-registry.json`（分组和 server 在 `mcp.json`）。
+连接 Hub 后，分组归属以 Hub 为准，中央仓库与 Hub 同步。每一轮同步分三步：
 
 1. **视图 → 中央仓库**：把视图里的修改收进中央仓库（软链接视图改的本来就是中央仓库里的文件；副本视图和自己上次同步时的状态比对）。
    - 视图里新建的 skill 会移进中央仓库，并发布到这个视图的**主分组**（`groups` 里的第一个）。
    - 视图里删除的 skill：如果它是从主分组来的，就把它从主分组移出；如果只来自共享分组，会被恢复回来（想在这个视图里隐藏它，就加到 `exclude`）。
-2. **中央仓库 ↔ Hub**：逐个 skill 三方比对。
+2. **中央仓库 ↔ Hub**（仅 Hub 模式）：逐个 skill 三方比对。
 3. **中央仓库 → 视图**：每个视图只显示属于它那些分组的 skill。个人视图默认用软链接；项目视图固定用真实副本，方便提交到 git。
 
 | 情况 | 动作 |
@@ -190,7 +206,7 @@ Hub 会按固定 commit 拉取并校验 `SKILL.md`；smsync 再校验 skill 名�
   `smsync history [NAME] [-p]` 查看历史，`smsync restore NAME REV` 把 skill 回滚到旧版本，下次同步上传到所有机器。
 - 视图模式：`sync`（双向）、`pull`（只从 Hub 拉取；视图里的修改不会发布，Hub 有更新时会覆盖，先备份）、`off`。
 
-调整 skill 的分组（以 Hub 为准，网页上改也可以）：
+调整 skill 的分组（本地由 SMsync 管理；连接 Hub 后以 Hub 为准，网页上改也可以）：
 
 ```bash
 smsync skill add owner/repo@skill --group common   # 从 GitHub/skills.sh 导入并发布到分组

@@ -194,7 +194,9 @@ def apply(items: dict[str, Item], mc: McpConfig, group: str, local_only: bool) -
         mc.bind(group, n)
         if local_only:
             mc.set_local_only(n, True)
-        remove += [f for f in it.found if json.dumps(f.cfg, sort_keys=True) == json.dumps(it.chosen.cfg, sort_keys=True)]
+        remove += [
+            f for f in it.found if json.dumps(f.cfg, sort_keys=True) == json.dumps(it.chosen.cfg, sort_keys=True)
+        ]
     mc.save()
     return remove
 
@@ -207,7 +209,9 @@ def remove_from_agents(found: list[Found]) -> None:
             continue
         try:
             if agents.AGENTS[f.agent].mcp.user_cli:
-                r = subprocess.run(["claude", "mcp", "remove", "--scope", "user", f.name], capture_output=True, text=True)
+                r = subprocess.run(
+                    ["claude", "mcp", "remove", "--scope", "user", f.name], capture_output=True, text=True
+                )
                 st = "removed" if r.returncode == 0 else f"failed: {(r.stderr or r.stdout).strip()}"
             else:
                 st = clients.merge_entry(Path(f.where), f.agent, f.name, None)

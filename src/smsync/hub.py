@@ -204,9 +204,23 @@ class Hub:
             raise BinaryFile(path)
         raise HubError(f"unexpected file payload for {path}: keys={sorted(d)}")
 
+    # ------------------------------------------------------------ skill revisions (MCPHub >= #1832)
+    def list_revisions(self, skill_id: str) -> list[dict]:
+        return self._call("GET", f"/api/skills/{skill_id}/revisions") or []
+
+    def restore_revision(self, skill_id: str, revision: int) -> dict:
+        return self._call("POST", f"/api/skills/{skill_id}/revisions/{int(revision)}/restore", {})
+
     # ------------------------------------------------------------ servers
     def list_servers(self) -> list[dict]:
         return self._call("GET", "/api/servers") or []
+
+    def get_server(self, name: str) -> dict:
+        """{name, status, tools, config}; the full config for the server's owner or an admin."""
+        return self._call("GET", f"/api/servers/{urllib.parse.quote(name, safe='')}") or {}
+
+    def create_server(self, name: str, config: dict) -> dict:
+        return self._call("POST", "/api/servers", {"name": name, "config": config})
 
     # ------------------------------------------------------------ groups
     def list_groups(self) -> list[dict]:
