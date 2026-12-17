@@ -77,7 +77,7 @@ class ViewSync:
                 self._warn_once(
                     "*group*" + g,
                     "missing",
-                    f"MCPHub group {g!r} does not exist; create it with `smsync group create {g}`"
+                    f"group {g!r} does not exist; create it with `smsync group create {g}`"
                     + (" (view skipped)" if g == self.v.primary else " (ignored)"),
                 )
         return self.v.primary in self.gids
@@ -98,8 +98,13 @@ class ViewSync:
     def primary_id(self) -> str:
         return self.gids[self.v.primary]
 
+    @property
+    def active_gids(self) -> set[str]:
+        """Ids of the groups shown here (disabled groups stay in the store but are hidden)."""
+        return {gid for name, gid in self.gids.items() if name not in self.v.disabled_groups}
+
     def shows(self, sk: dict | None) -> bool:
-        return sk is not None and bool(set(sk.get("groupIds") or []) & set(self.gids.values()))
+        return sk is not None and bool(set(sk.get("groupIds") or []) & self.active_gids)
 
     def desired(self, catalog: dict[str, dict]) -> set[str]:
         names = set(self.store.local.names())
@@ -107,6 +112,8 @@ class ViewSync:
             names |= set(catalog)
         out = {n for n in names if self.wanted(n) and (self.shows(catalog.get(n)) or n in self.state["new"])}
         for n in self.state["skills"]:  # temporarily broken skills keep their place
+            if not self.wanted(n):  # excluded since (`smsync skill off`): leaves the view
+                continue
             if n in self.store.bad or (self.shows(catalog.get(n)) and self.store.local.path(n).is_dir()):
                 out.add(n)
         return out
@@ -259,7 +266,12 @@ class ViewSync:
                 self.deleting.add(name)
                 intents.append(self._intent("unpublish", name))
             else:
-                via = sorted(n for n, g in self.gids.items() if g in (sk.get("groupIds") or []))
+                via = sorted(
+                    n for n, g in self.gids.items() if g in (sk.get("groupIds") or []) and g in self.active_gids
+                )
+                if not via:  # only in disabled groups: nothing to restore
+                    skills.pop(name)
+                    continue
                 self._warn_once(
                     name,
                     "restore",

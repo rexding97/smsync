@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.6.0 - 2026-12-18
+
+Local mode: SMsync works without an MCPHub.
+
+- `smsync init` without `--hub` sets up local mode: groups live in `~/.config/smsync/mcp.json`
+  (MCPHub's own format), skill membership in `<data>/state/local-registry.json`, and the store is
+  the content. The same commands work in both modes (`group create/list/delete`, `skill groups`,
+  `skill list`, `history`, `restore`, projects). Hub-only commands (`login`, `logout`) say so.
+- `smsync import skills`: collect skills from the agents' own skill dirs (Claude Code, Hermes,
+  Kiro, ... and older dirs such as `~/.codex/skills`, `~/.kimi-code/skills`,
+  `~/.config/opencode/skills`), dedupe identical copies, and never pick between differing copies
+  on its own (asks in a terminal, otherwise skips; `--prefer newest|store|<agent>`). Versions not
+  kept are committed to the store history (`smsync restore NAME REV`) and backed up; originals
+  become links to the view, or are removed where the agent reads `~/.agents/skills` anyway.
+  Sources recorded by the skills.sh CLI lock files are carried over.
+- Skill sources: `skill add` records where a skill came from (now fetched by SMsync itself: commit
+  via `git ls-remote`, files from the codeload tarball of that commit; no GitHub API rate limit),
+  `skill check` looks for newer commits, `skill update` updates and never overwrites local edits
+  silently (`--force` keeps them in the history), `skill source NAME SPEC` sets one by hand.
+- `skill off/on NAME [--project]`: hide a skill in a view without deleting it (`exclude`).
+- `group off/on NAME [--project]`: hide a group's skills in a view; they stay in the store
+  (`disabled_groups`). `group delete NAME`.
+- Fix: a skill added to `exclude` now leaves the view (its link stayed before).
+
 ## 0.5.0 - 2026-12-17
 
 - `group bind <group> <server> [--tools a,b|all]` / `group unbind <group> <server>`: add an MCP

@@ -114,6 +114,61 @@ class History:
             return False
         return self.commit("; ".join(kinds) if kinds else "sync " + ", ".join(names))
 
+    def record_variant(self, name: str, files: dict[str, bytes], subject: str) -> str | None:
+        """Commit `files` as skill NAME without touching the working tree; returns the short commit.
+
+        `smsync import` keeps every copy it did not choose this way: the copy becomes a commit that
+        `smsync restore NAME REV` can bring back. The next cycle's snapshot commits the real content
+        on top again. Never raises (history is a convenience).
+        """
+        import tempfile
+
+        try:
+            if self.enabled:
+                self.root.mkdir(parents=True, exist_ok=True)
+            if not self.ensure():
+                return None
+            self.commit("edit " + name)  # whatever is in the store now is in the history first
+            with tempfile.TemporaryDirectory() as td:
+                env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+                env.update(GIT_INDEX_FILE=os.path.join(td, "index"), GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1")
+
+                def g(*args: str, data: bytes | None = None) -> str:
+                    cmd = [
+                        "git",
+                        "-c", f"user.name=smsync@{host()}",
+                        "-c", f"user.email=smsync@{host()}",
+                        "-c", "commit.gpgsign=false",
+                        *args,
+                    ]  # fmt: skip
+                    r = subprocess.run(cmd, cwd=self.root, env=env, input=data, capture_output=True)
+                    if r.returncode != 0:
+                        raise SmsyncError(f"git {args[0]} failed: {r.stderr.decode(errors='replace').strip()}")
+                    return r.stdout.decode().strip()
+
+                has_head = self.git("rev-parse", "--verify", "-q", "HEAD", check=False).returncode == 0
+                if has_head:
+                    g("read-tree", "HEAD")
+                    g("rm", "-r", "-q", "--cached", "--ignore-unmatch", f"{name}/")
+                for rel in sorted(files):
+                    if "\n" in rel or rel.startswith("/") or ".." in rel.split("/"):
+                        continue
+                    blob = g("hash-object", "-w", "--stdin", data=files[rel])
+                    mode = "100755" if files[rel].startswith(b"#!") else "100644"
+                    g("update-index", "--add", "--cacheinfo", f"{mode},{blob},{name}/{rel}")
+                tree = g("write-tree")
+                args = ["commit-tree", tree, "-m", f"{subject}\n\nhost: {host()}"]
+                if has_head:
+                    args[2:2] = ["-p", "HEAD"]
+                commit = g(*args)
+                g("update-ref", "HEAD", commit)
+            # the working tree still holds the current content; bring the real index in step with HEAD
+            self.git("read-tree", "HEAD", check=False)
+            return commit[:7]
+        except Exception as e:
+            warn(f"[history] could not record {name} ({subject}): {e}")
+            return None
+
     # ------------------------------------------------------------------ user commands
     def log(self, name: str | None, patch: bool, limit: int) -> str:
         if not self.ensure():

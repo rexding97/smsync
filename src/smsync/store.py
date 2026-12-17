@@ -34,7 +34,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .hub import BinaryFile, Hub, file_digests
+from .hub import BinaryFile, Hub, file_digests  # Hub or LocalHub (same API)
 from .localfs import SkillDir, safe_rel, valid_name
 from .util import digest_map, log, read_json, warn, write_json
 
@@ -230,7 +230,8 @@ class Store:
     # ------------------------------------------------------------------ actions
     def _upload(self, name: str, sk: dict | None, add: list[str], gids: set[str], extra: dict[str, bytes]) -> dict:
         real = self.local.scan(name)
-        self._log("UPLOAD", name, f"({len(real)} files)")
+        local = getattr(self.hub, "kind", "hub") == "local"
+        self._log("ADD" if local and sk is None else "UPLOAD", name, f"({len(real)} files)")
         if self.dry:
             return sk or {"id": "?", "name": name, "groupIds": add}
         payload = self.local.read_all(name, real)

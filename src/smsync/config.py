@@ -19,9 +19,11 @@ MODES = ("sync", "pull", "off")
 MATERIALIZE = ("link", "copy")
 DEFAULT_EXCLUDE_FILES = [".git", "__pycache__", "*.pyc", ".DS_Store", "*.swp", "*~", ".smsync-*"]
 
+DEFAULT_GATEWAY_PORT = 27027
+
 USER_CONFIG_TEMPLATE = """\
-# smsync user configuration. Docs: https://github.com/rexding97/smsync
-hub_url = "{hub_url}"
+# SMsync user configuration. Docs: https://github.com/rexding97/smsync
+{hub_line}
 # insecure_tls = false     # skip TLS verification (self-signed hubs only)
 interval = 20              # seconds between daemon cycles
 max_delete = 2             # max deletions per cycle (safety net)
@@ -36,7 +38,8 @@ agents = "auto"
 
 [global]                            # your personal view of the store
 dir = "~/.agents/skills"            # read directly by most agents
-groups = ["{group}"]                # MCPHub groups shown here; new skills go to the first one
+groups = ["{group}"]                # groups shown here; new skills go to the first one
+# disabled_groups = []              # groups kept in the store but hidden here (`smsync group off`)
 mode = "sync"                       # sync | pull | off
 materialize = "link"                # link: symlinks into the store | copy: real files
 # claude_links = "~/.claude/skills" # where Claude Code's links go; "" to disable
@@ -46,12 +49,28 @@ exclude = []
 [mcp]
 env_var = "SMSYNC_MCP_TOKEN"        # env var holding the group-scoped MCP key for clients
 server_name = "smsync"              # entry name written into client MCP configs
+{gateway_lines}
 """
+
+HUB_LINE = 'hub_url = "{hub_url}"'
+LOCAL_HUB_LINE = """\
+# Local mode: groups, skills and MCP servers live on this machine (~/.config/smsync/mcp.json).
+# `smsync hub connect URL` connects an MCPHub for several machines and sets hub_url here.
+# hub_url = \"\""""
+LOCAL_GATEWAY_LINES = """\
+# The service serves every group's MCP servers at http://127.0.0.1:<port>/mcp/<group>
+gateway = true
+port = {port}
+# local_token = false               # require $env_var as a bearer token on the local gateway"""
+HUB_GATEWAY_LINES = """\
+# gateway = false                   # serve /mcp/<group> locally too (this machine's servers + the hub)
+# port = {port}"""
 
 PROJECT_TEMPLATE = """\
 # smsync project file - commit this to git. Docs: https://github.com/rexding97/smsync
-groups = ["{group}"]         # MCPHub groups for this project; the first one owns new skills,
+groups = ["{group}"]         # groups for this project; the first one owns new skills,
                              # MCP servers and instructions; add shared groups after it
+# disabled_groups = []       # groups kept but hidden in this project (`smsync group off G --project`)
 skills_dir = ".agents/skills"  # real copies, committed; read directly by most agents
 mode = "sync"                # sync | pull | off
 claude_links = true          # relative symlinks in .claude/skills for Claude Code
@@ -86,6 +105,11 @@ class View:
     exclude: list[str] = field(default_factory=list)
     instructions_file: Path | None = None
     project_root: Path | None = None
+    disabled_groups: list[str] = field(default_factory=list)  # kept in the store, not shown here
+
+    @property
+    def active_groups(self) -> list[str]:
+        return [g for g in self.groups if g not in self.disabled_groups]
 
     @property
     def primary(self) -> str:
@@ -104,6 +128,14 @@ def _mode(v: Any, where: str) -> str:
     if v not in MODES:
         raise SmsyncError(f"{where}: mode must be one of {MODES}, got {v!r}")
     return v
+
+
+def _disabled(d: dict, groups: list[str], where: str) -> list[str]:
+    v = d.get("disabled_groups") or []
+    v = [v] if isinstance(v, str) else [str(x) for x in v]
+    if groups and groups[0] in v:
+        raise SmsyncError(f"{where}: the first group ({groups[0]!r}) owns new skills and cannot be disabled")
+    return [g for g in v if g in groups]
 
 
 def _groups(d: dict, where: str) -> list[str]:
@@ -141,6 +173,34 @@ class UserConfig:
     global_: dict = field(default_factory=dict)
     mcp: dict = field(default_factory=dict)
     agents_setting: Any = field(default_factory=lambda: list(agent_registry.DEFAULT_AGENTS))
+    backend_setting: str | None = None
+
+    @property
+    def backend(self) -> str:
+        """"local" (no hub: everything on this machine) or "hub" (an MCPHub instance)."""
+        return self.backend_setting or ("hub" if self.hub_url else "local")
+
+    @property
+    def local(self) -> bool:
+        return self.backend == "local"
+
+    @property
+    def gateway(self) -> bool:
+        """Serve /mcp/<group> on 127.0.0.1 (default: on in local mode, off with a hub)."""
+        v = self.mcp.get("gateway")
+        return self.local if v is None else bool(v)
+
+    @property
+    def gateway_port(self) -> int:
+        return int(self.mcp.get("port") or DEFAULT_GATEWAY_PORT)
+
+    @property
+    def gateway_url(self) -> str:
+        return f"http://127.0.0.1:{self.gateway_port}"
+
+    @property
+    def local_token(self) -> bool:
+        return bool(self.mcp.get("local_token", False))
 
     @property
     def agents(self) -> list[str]:
@@ -189,6 +249,7 @@ class UserConfig:
             label="global",
             dir=expand(g.get("dir") or "~/.agents/skills"),
             groups=groups,
+            disabled_groups=_disabled(g, groups, where),
             mode=mode,
             materialize="copy" if mode == "pull" else mat,
             links=links,
@@ -205,8 +266,14 @@ def user_config_path() -> Path:
 def load_user_config(path: Path | None = None) -> UserConfig:
     path = path or user_config_path()
     d = _load_toml(path)
+    backend = d.get("backend")
+    if backend is not None and backend not in ("local", "hub"):
+        raise SmsyncError(f"{path}: backend must be 'local' or 'hub'")
+    if backend == "hub" and not d.get("hub_url"):
+        raise SmsyncError(f"{path}: backend = 'hub' needs hub_url")
     return UserConfig(
         path=path,
+        backend_setting=backend,
         hub_url=str(d.get("hub_url") or "").rstrip("/"),
         insecure_tls=bool(d.get("insecure_tls", False)),
         interval=int(d.get("interval", 20)),
@@ -228,10 +295,19 @@ def _agents(v, where: str, allow_auto: bool = True):
     return v
 
 
-def write_user_config(hub_url: str, group: str, path: Path | None = None) -> Path:
+def render_user_config(hub_url: str | None, group: str) -> str:
+    port = DEFAULT_GATEWAY_PORT
+    if hub_url:
+        hub_line, gw = HUB_LINE.format(hub_url=hub_url.rstrip("/")), HUB_GATEWAY_LINES.format(port=port)
+    else:
+        hub_line, gw = LOCAL_HUB_LINE, LOCAL_GATEWAY_LINES.format(port=port)
+    return USER_CONFIG_TEMPLATE.format(hub_line=hub_line, group=group, gateway_lines=gw)
+
+
+def write_user_config(hub_url: str | None, group: str, path: Path | None = None) -> Path:
     path = path or user_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(USER_CONFIG_TEMPLATE.format(hub_url=hub_url.rstrip("/"), group=group), encoding="utf-8")
+    path.write_text(render_user_config(hub_url, group), encoding="utf-8")
     return path
 
 
@@ -247,6 +323,7 @@ class ProjectConfig:
     include: list[str] = field(default_factory=lambda: ["*"])
     exclude: list[str] = field(default_factory=list)
     clients: dict = field(default_factory=lambda: {k: True for k in agent_registry.DEFAULT_AGENTS})
+    disabled_groups: list[str] = field(default_factory=list)
 
     @property
     def group(self) -> str:
@@ -271,6 +348,7 @@ class ProjectConfig:
             exclude=self.exclude,
             instructions_file=(self.root / self.instructions) if self.instructions else None,
             project_root=self.root,
+            disabled_groups=list(self.disabled_groups),
         )
 
 
@@ -305,6 +383,7 @@ def load_project(root: Path) -> ProjectConfig:
         include=list(d.get("include") or ["*"]),
         exclude=list(d.get("exclude") or []),
         clients=clients,
+        disabled_groups=_disabled(d, groups, where),
     )
 
 

@@ -14,7 +14,8 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import unquote
 
-from . import __version__, agents, clients, service
+from . import __version__, agents, clients, importer, service, tomledit
+from . import sources as srcmod
 from .config import (
     PROJECT_FILE,
     View,
@@ -33,7 +34,8 @@ from .config import (
 from .history import History
 from .hub import BinaryFile, Credentials, Hub, HubError
 from .keys import sync_mcp_key_scope, wanted_groups
-from .localfs import valid_name
+from .localfs import SkillDir, valid_name
+from .localhub import LocalHub
 from .sync import Syncer
 from .util import SmsyncError, atomic_write, config_dir, data_dir, log, read_json, set_verbose, warn
 
@@ -42,7 +44,22 @@ HOST = socket.gethostname().split(".")[0]
 
 # ------------------------------------------------------------------ plumbing
 def _hub(cfg, creds: Credentials | None = None) -> Hub:
+    _need_hub(cfg)
     return Hub(cfg.hub_url, creds or resolve_credentials(), insecure=cfg.insecure_tls)
+
+
+def _need_hub(cfg, what: str = "this command") -> None:
+    if cfg.local:
+        raise SmsyncError(
+            f"{what} needs an MCPHub; this machine runs in local mode (connect one: smsync hub connect URL)"
+        )
+
+
+def _backend(cfg):
+    """Where groups and skills live: the hub, or this machine (local mode)."""
+    if cfg.local:
+        return LocalHub(cfg.store_dir, cfg.exclude_files)
+    return _hub(cfg)
 
 
 def _views(cfg) -> list[View]:
@@ -69,7 +86,7 @@ def _syncer(cfg, hub: Hub, **kw) -> Syncer:
     return Syncer(hub, views, cfg.store_dir, cfg.exclude_files, max_delete=cfg.max_delete, history=cfg.history, **kw)
 
 
-def _groups_by_name(hub: Hub) -> dict[str, dict]:
+def _groups_by_name(hub) -> dict[str, dict]:
     return {g["name"]: g for g in hub.list_groups()}
 
 
@@ -97,18 +114,31 @@ def cmd_init(a) -> int:
     p = user_config_path()
     if p.exists() and not a.force:
         raise SmsyncError(f"{p} already exists (use --force to overwrite)")
-    hub_url = a.hub or input("MCPHub URL (e.g. https://mcphub.example.com): ").strip()
-    info = Hub(hub_url, Credentials()).public_config()
-    write_user_config(hub_url, a.group, p)
-    log(f"wrote {p} (hub {info.get('name', 'mcphub')} version {info.get('version', '?')})")
     found = agents.detected()
+    if a.hub:
+        info = Hub(a.hub, Credentials()).public_config()
+        write_user_config(a.hub, a.group, p)
+        log(f"wrote {p} (hub {info.get('name', 'mcphub')} version {info.get('version', '?')})")
+        log(f'agents detected here: {", ".join(found) or "none"} (agents = "auto"; see `smsync agents --detect`)')
+        log("next: smsync login")
+        return 0
+    write_user_config(None, a.group, p)
+    cfg = load_user_config(p)
+    LocalHub(cfg.store_dir, cfg.exclude_files).create_group(a.group, description="created by smsync init")
+    log(f"wrote {p} (local mode: no hub needed; group {a.group!r} in {config_dir() / 'mcp.json'})")
     log(f'agents detected here: {", ".join(found) or "none"} (agents = "auto"; see `smsync agents --detect`)')
-    log("next: smsync login")
+    log("next steps:")
+    log("  smsync import skills          # collect the skills already in your agents' dirs")
+    log("  smsync import mcp             # collect their MCP servers into one gateway")
+    log("  smsync sync && smsync service install")
+    log("  smsync clients write --user   # point every agent at http://127.0.0.1:%d/mcp/%s" % (cfg.gateway_port, a.group))
+    log("later, for several machines: smsync hub connect https://your-mcphub")
     return 0
 
 
 def cmd_login(a) -> int:
     cfg = load_user_config()
+    _need_hub(cfg, "login")
     username = a.username or input("MCPHub username: ").strip()
     password = sys.stdin.readline().rstrip("\n") if a.password_stdin else getpass.getpass("MCPHub password: ")
     hub = Hub(cfg.hub_url, Credentials(username=username, password=password), insecure=cfg.insecure_tls)
@@ -138,6 +168,7 @@ def cmd_login(a) -> int:
 
 def cmd_logout(a) -> int:
     cfg = load_user_config()
+    _need_hub(cfg, "logout")
     creds = load_credentials_file()
     hub = _hub(cfg)
     for kid in (creds.get("mcp_key_id"), creds.get("api_key_id")):
@@ -167,10 +198,10 @@ def cmd_sync(a) -> int:
     elif a.global_only:
         only = {"global"}
     lock = None if a.dry_run else _lock()
-    hub = _hub(cfg)
+    hub = _backend(cfg)
     s = _syncer(cfg, hub, dry_run=a.dry_run, debounce=False, force_upload=set(a.force_upload or []), only=only)
     acts = s.cycle()
-    if not a.dry_run:
+    if not a.dry_run and not cfg.local:
         _auto_key_scope(hub, [vs.v for vs in s.views], {})
     log(("planned" if a.dry_run else "done") + f": {len(acts)} change(s), {len(s.views)} view(s)")
     del lock
@@ -184,7 +215,8 @@ def cmd_daemon(a) -> int:
     key_memo: dict = {}
     cycles = 0
     cfg = load_user_config()
-    log(f"smsync {__version__} daemon started (hub {cfg.hub_url}, every {cfg.interval}s)")
+    where = "local mode" if cfg.local else f"hub {cfg.hub_url}"
+    log(f"smsync {__version__} daemon started ({where}, every {cfg.interval}s)")
     while True:
         try:
             files = [user_config_path()] + [p / PROJECT_FILE for p in registered_projects()]
@@ -200,14 +232,16 @@ def cmd_daemon(a) -> int:
                             "add its MCP entry with `smsync clients write --user`"
                         )
                 cfg = load_user_config()
-                fresh = _syncer(cfg, _hub(cfg))
+                fresh = _syncer(cfg, _backend(cfg))
                 if syncer:
                     fresh.adopt_runtime(syncer)
                 syncer, stamp = fresh, new_stamp
                 log("views:", "; ".join(f"{vs.v.dir} <- {','.join(vs.v.groups)} ({vs.v.mode})" for vs in syncer.views))
                 cycles = 0
             syncer.cycle()
-            if cycles % max(1, 600 // max(5, cfg.interval)) == 0:  # on (re)load, then about every 10 minutes
+            if isinstance(syncer.hub, LocalHub):
+                syncer.hub.reload()  # mcp.json / registry may have been edited by a command
+            elif cycles % max(1, 600 // max(5, cfg.interval)) == 0:  # on (re)load, then about every 10 minutes
                 _auto_key_scope(syncer.hub, [vs.v for vs in syncer.views], key_memo)
             cycles += 1
         except SmsyncError as e:
@@ -220,9 +254,14 @@ def cmd_daemon(a) -> int:
 
 def cmd_status(a) -> int:
     cfg = load_user_config()
-    creds = resolve_credentials()
-    print(f"hub:      {cfg.hub_url}")
-    print(f"auth:     {'api key' if creds.api_key else 'password' if creds.password else 'NOT LOGGED IN'}")
+    if cfg.local:
+        print("mode:     local (groups, skills and MCP servers on this machine; `smsync hub connect` for more)")
+    else:
+        creds = resolve_credentials()
+        print(f"hub:      {cfg.hub_url}")
+        print(f"auth:     {'api key' if creds.api_key else 'password' if creds.password else 'NOT LOGGED IN'}")
+    if cfg.gateway:
+        print(f"gateway:  {cfg.gateway_url}/mcp/<group>")
     print(f"service:  {service.status()}")
     st = read_json(data_dir() / "state" / "store.json", {}) or {}
     print(f"store:    {cfg.store_dir} ({len(st.get('skills', {}))} skills synced)")
@@ -237,12 +276,12 @@ def cmd_status(a) -> int:
 
 
 # ------------------------------------------------------------------ projects & groups
-def _ensure_group(hub: Hub, name: str, create: bool, delivery: str = "off") -> dict:
+def _ensure_group(hub, name: str, create: bool, delivery: str = "off") -> dict:
     groups = _groups_by_name(hub)
     if name in groups:
         return groups[name]
     if not create:
-        raise SmsyncError(f"group {name!r} does not exist on the hub (pass --create-group)")
+        raise SmsyncError(f"group {name!r} does not exist (create it: smsync group create {name})")
     g = hub.create_group(name, description=f"created by smsync on {HOST}", skills_delivery=delivery)
     log(f"created group {name!r} (skillsDelivery={delivery})")
     return g
@@ -259,7 +298,7 @@ def cmd_project_init(a) -> int:
         write_project_file(root, groups)
         log(f"wrote {pf}")
     cfg = load_user_config()
-    hub = _hub(cfg)
+    hub = _backend(cfg)
     _ensure_group(hub, groups[0], create=not a.no_create_group)
     for g in groups[1:]:
         _ensure_group(hub, g, create=False)
@@ -327,7 +366,7 @@ def _server_summary(servers) -> str:
 
 def cmd_group_list(a) -> int:
     cfg = load_user_config()
-    hub = _hub(cfg)
+    hub = _backend(cfg)
     skills = hub.list_skills()
     for g in hub.list_groups():
         n = sum(1 for s in skills if g["id"] in (s.get("groupIds") or []))
@@ -339,7 +378,7 @@ def cmd_group_list(a) -> int:
 
 def cmd_group_create(a) -> int:
     cfg = load_user_config()
-    _ensure_group(_hub(cfg), a.name, create=True, delivery=a.delivery)
+    _ensure_group(_backend(cfg), a.name, create=True, delivery=a.delivery)
     return 0
 
 
@@ -357,7 +396,7 @@ def _server_tool_names(meta: list[dict], server: str) -> set[str]:
 def cmd_group_bind(a) -> int:
     """Add an MCP server to a group, or change the group's tool whitelist for it."""
     cfg = load_user_config()
-    hub = _hub(cfg)
+    hub = _backend(cfg)
     g = _groups_by_name(hub).get(a.group)
     if g is None:
         raise SmsyncError(f"group {a.group!r} does not exist")
@@ -368,7 +407,8 @@ def cmd_group_bind(a) -> int:
         known = {str(s.get("name") or "") for s in meta}
         if a.server not in known:
             raise SmsyncError(
-                f"server {a.server!r} is not registered on the hub (known: {', '.join(sorted(known)) or 'none'})"
+                f"server {a.server!r} is not registered (known: {', '.join(sorted(known)) or 'none'})"
+                + (f"; add it: smsync mcp add {a.server} -- COMMAND ARGS" if cfg.local else "")
             )
         tools = _parse_tools(a.tools) if a.tools is not None else "all"
         servers.append({"name": a.server, "tools": tools, "prompts": "all", "resources": "all"})
@@ -399,7 +439,7 @@ def cmd_group_bind(a) -> int:
 
 def cmd_group_unbind(a) -> int:
     cfg = load_user_config()
-    hub = _hub(cfg)
+    hub = _backend(cfg)
     g = _groups_by_name(hub).get(a.group)
     if g is None:
         raise SmsyncError(f"group {a.group!r} does not exist")
@@ -419,6 +459,8 @@ def env_file() -> Path:
 
 def cmd_key_ensure(a) -> int:
     cfg = load_user_config()
+    if cfg.local:
+        return _local_token_ensure(cfg)
     hub = _hub(cfg)
     views = _views(cfg)
     wanted = wanted_groups(views)
@@ -469,9 +511,38 @@ def _auto_key_scope(hub: Hub, views, memo: dict) -> None:
     memo["note"] = note
 
 
+def _local_token_ensure(cfg) -> int:
+    """Local mode: a key for the local gateway, only when `[mcp] local_token = true`."""
+    if not cfg.local_token:
+        log("local mode: the gateway on 127.0.0.1 needs no key (set `local_token = true` under [mcp] to require one)")
+        return 0
+    import secrets
+
+    creds = load_credentials_file()
+    if not creds.get("local_token"):
+        creds["local_token"] = "smsync_" + secrets.token_urlsafe(32)
+        save_credentials_file(creds)
+        log("created a key for the local gateway")
+    atomic_write(env_file(), f"{cfg.mcp_env_var}={creds['local_token']}\n".encode(), 0o600)
+    log(f'wrote {env_file()} (load it with: eval "$(smsync env)")')
+    return 0
+
+
+def _gateway_probe(cfg) -> str:
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"{cfg.gateway_url}/healthz", timeout=3) as r:
+            body = r.read().decode(errors="replace")
+    except Exception as e:
+        raise SmsyncError(f"{cfg.gateway_url} not answering ({e}); is the service running? (smsync service install)")
+    return f"{cfg.gateway_url} ({body.strip()})"
+
+
 def cmd_env(a) -> int:
     cfg = load_user_config()
-    tok = load_credentials_file().get("mcp_token")
+    creds = load_credentials_file()
+    tok = creds.get("local_token") if cfg.local else creds.get("mcp_token")
     if not tok:
         raise SmsyncError("no MCP key yet (run `smsync key ensure`)")
     print(f"export {cfg.mcp_env_var}={tok}")
@@ -663,21 +734,31 @@ def cmd_restore(a) -> int:
 
 def cmd_skill_list(a) -> int:
     cfg = load_user_config()
-    hub = _hub(cfg)
+    hub = _backend(cfg)
     names = {g["id"]: g["name"] for g in hub.list_groups()}
     views = _views(cfg)
+    from .util import match_any
+
+    src = srcmod.Sources()
     for s in sorted(hub.list_skills(), key=lambda s: s["name"]):
         gs = [names.get(g, g) for g in s.get("groupIds") or []]
-        shown = [v.label for v in views if set(gs) & set(v.groups)]
-        if a.all or shown:
-            print(f"{s['name']}\tgroups={','.join(gs) or '-'}\tviews={','.join(shown) or '-'}")
+        shown, off = [], []
+        for v in views:
+            if set(gs) & set(v.groups):
+                hidden = match_any(s["name"], v.exclude) or not (set(gs) & set(v.active_groups))
+                (off if hidden else shown).append(v.label)
+        if a.all or shown or off:
+            rec = src.get(s["name"])
+            extra = f"\toff={','.join(off)}" if off else ""
+            extra += f"\tsource={rec['repo']}" if rec else ""
+            print(f"{s['name']}\tgroups={','.join(gs) or '-'}\tviews={','.join(shown) or '-'}{extra}")
     return 0
 
 
 def cmd_skill_groups(a) -> int:
     """Change a skill's group membership on the hub (the hub owns membership)."""
     cfg = load_user_config()
-    hub = _hub(cfg)
+    hub = _backend(cfg)
     groups = _groups_by_name(hub)
     for g in (a.add or []) + (a.remove or []):
         if g not in groups:
@@ -696,67 +777,35 @@ def cmd_skill_groups(a) -> int:
     return 0
 
 
-def _skill_import_url(spec: str) -> tuple[str, str]:
-    """Map OWNER/REPO[@SKILL] to a skills.sh URL; pass skills.sh / GitHub directory URLs through.
-
-    Returns (url, expected skill name).
-    """
-    if spec.startswith(("https://skills.sh/", "https://www.skills.sh/")):
-        rest = spec.split("://", 1)[1].split("/", 1)[1].strip("/")
-        parts = [p for p in rest.split("/") if p]
-        if len(parts) != 3:
-            raise SmsyncError("expected a skills.sh URL like https://skills.sh/OWNER/REPO/SKILL")
-        return spec, unquote(parts[2])
-    if spec.startswith("https://github.com/"):
-        parts = [p for p in spec.split("https://github.com/", 1)[1].strip("/").split("/") if p]
-        if len(parts) < 5 or parts[2] != "tree":
-            raise SmsyncError("expected a GitHub directory URL like https://github.com/OWNER/REPO/tree/REF/DIRECTORY")
-        return spec, unquote(parts[-1])
-    m = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9_.-]{1,100})(?:@([a-z0-9]+(?:-[a-z0-9]+)*))?", spec)
-    if not m or m.group(2) in (".", "..") or ".." in m.group(2):
-        raise SmsyncError("expected OWNER/REPO[@SKILL], a skills.sh URL or a GitHub directory URL")
-    owner, repo, skill = m.group(1), m.group(2), m.group(3) or m.group(2)
-    return f"https://skills.sh/{owner}/{repo}/{skill}", skill
-
-
 def cmd_skill_add(a) -> int:
-    """Import a skill through the hub (pinned fetch + validation) and publish it to one group."""
+    """Import a skill from GitHub / skills.sh into one group, and remember where it came from."""
     cfg = load_user_config()
-    hub = _hub(cfg)
-    url, expected = _skill_import_url(a.spec)
-    if not valid_name(expected):
-        raise SmsyncError(f"invalid skill name {expected!r}")
+    spec = srcmod.parse_spec(a.spec)
     gv = cfg.global_view()
     group_name = a.group or (gv.groups[0] if gv else None)
     if not group_name:
         raise SmsyncError("no --group given and no [global] groups configured")
+    hub = _backend(cfg)
     group = _groups_by_name(hub).get(group_name)
     if group is None:
         raise SmsyncError(f"group {group_name!r} does not exist (create it with `smsync group create {group_name}`)")
-    if any(s.get("name") == expected for s in hub.list_skills()):
-        raise SmsyncError(
-            f"skill {expected!r} already exists on the hub; use `smsync skill groups` to change its groups"
-        )
-    if (cfg.store_dir / expected).exists():
-        raise SmsyncError(f"skill {expected!r} already exists in the store; edit or remove it first")
-    sk = hub.import_skill(url)
-    try:
-        name = str(sk.get("name") or "")
-        if not valid_name(name):
-            raise SmsyncError(f"imported skill has an invalid name {name!r}")
-        if name != expected:
-            raise SmsyncError(f"imported skill is named {name!r}, expected {expected!r}")
-        binary = []
-        for f in sk.get("files") or []:
-            try:
-                hub.get_file(sk["id"], f["path"])
-            except BinaryFile:
-                binary.append(f["path"])
+    log(f"fetching {spec.label()} from GitHub ...")
+    name, commit, path, files = srcmod.fetch(spec)
+    if spec.skill and name != spec.skill and spec.path is None:
+        raise SmsyncError(f"{spec.label()} is a skill named {name!r}, expected {spec.skill!r}")
+    if any(s.get("name") == name for s in hub.list_skills()):
+        raise SmsyncError(f"skill {name!r} already exists; `smsync skill update {name}` or `smsync skill groups`")
+    if (cfg.store_dir / name).exists():
+        raise SmsyncError(f"skill {name!r} already exists in the store; edit or remove it first")
+    if not cfg.local:
+        binary = [p for p, b in files.items() if b"\x00" in b or not _is_utf8(b)]
         if binary and not a.allow_binary:
             raise SmsyncError(
                 "skill contains binary files the hub API cannot serve to other machines: "
-                f"{', '.join(binary)} (pass --allow-binary to publish anyway)"
+                f"{', '.join(sorted(binary))} (pass --allow-binary to publish anyway)"
             )
+    sk = hub.upload_skill(name, files)
+    try:
         sk = hub.set_publication(sk, groupIds=[group["id"]], enabled=True)
     except BaseException:
         try:
@@ -764,16 +813,252 @@ def cmd_skill_add(a) -> int:
         except Exception:
             pass
         raise
-    n = len(sk.get("files") or [])
-    log(f"published {name} ({n} files) to group {group['name']}")
-    if binary:
-        log(f"note: binary files will be missing on other machines (hub cannot serve them): {', '.join(binary)}")
-    views = [v for v in _views(cfg) if group["name"] in v.groups]
+    src = srcmod.Sources()
+    src.set(name, spec.repo, spec.ref, path, commit, srcmod.digests(files))
+    src.save()
+    log(f"added {name} ({len(files)} files, {spec.repo}@{commit[:7]}) to group {group['name']}")
+    views = [v for v in _views(cfg) if group["name"] in v.active_groups]
     if not views:
         log(f"no local view shows group {group['name']}; add it to a project or [global] groups to get the skill here")
     else:
-        log("views follow on the next sync (or run `smsync sync`)")
+        log("views follow on the next sync (or run `smsync sync`); `smsync skill check` looks for updates")
     return 0
+
+
+def _is_utf8(b: bytes) -> bool:
+    try:
+        b.decode("utf-8")
+        return True
+    except UnicodeDecodeError:
+        return False
+
+
+def _store_dir(cfg) -> SkillDir:
+    return SkillDir(cfg.store_dir, cfg.exclude_files)
+
+
+def cmd_skill_check(a) -> int:
+    cfg = load_user_config()
+    src = srcmod.Sources()
+    names = [a.name] if a.name else sorted(src.skills)
+    if not names:
+        print("no skill has a recorded source (smsync skill add, smsync import skills, smsync skill source)")
+        return 0
+    store = _store_dir(cfg)
+    for n in names:
+        rec = src.get(n)
+        if rec is None:
+            print(f"{n}\tno recorded source")
+            continue
+        try:
+            latest = srcmod.resolve_commit(rec["repo"], rec.get("ref"))
+        except SmsyncError as e:
+            print(f"{n}\t{rec['repo']}\tERROR {e}")
+            continue
+        local = "edited here" if n in store.names() and rec.get("base") and store.scan(n) != rec["base"] else ""
+        if rec.get("commit") == latest:
+            state = "up to date"
+        else:
+            state = f"update available ({(rec.get('commit') or '?')[:7]} -> {latest[:7]})"
+        print(f"{n}\t{rec['repo']}\t{state}" + (f"\t{local}" if local else ""))
+    return 0
+
+
+def cmd_skill_update(a) -> int:
+    """Bring skills up to date with their source; local edits are never overwritten silently."""
+    cfg = load_user_config()
+    src = srcmod.Sources()
+    names = a.names or sorted(src.skills)
+    store = _store_dir(cfg)
+    hist = History(cfg.store_dir, cfg.history)
+    changed = 0
+    for n in names:
+        rec = src.get(n)
+        if rec is None:
+            warn(f"{n}: no recorded source (smsync skill source {n} OWNER/REPO[@SKILL])")
+            continue
+        if n not in store.names():
+            warn(f"{n}: not in the store (is it in one of your groups?)")
+            continue
+        spec = srcmod.Spec(rec["repo"], n, rec.get("ref"), rec.get("path"))
+        latest = srcmod.resolve_commit(spec.repo, spec.ref)
+        if rec.get("commit") == latest and not a.force:
+            log(f"{n}: up to date ({latest[:7]})")
+            continue
+        _name, commit, path, files = srcmod.fetch(spec, latest)
+        U, S, B = srcmod.digests(files), store.scan(n), rec.get("base")
+        if U == S:
+            log(f"{n}: content already matches {spec.repo}@{commit[:7]}")
+        elif B is not None and S != B and not a.force:
+            warn(
+                f"{n}: edited here since it was fetched, and {spec.repo} changed too; not overwriting. "
+                f"Merge by hand, or `smsync skill update {n} --force` (your version stays in `smsync history {n}`)"
+            )
+            continue
+        else:
+            hist.commit("edit " + n)  # the current version is in the history before it is replaced
+            store.write_skill(n, files)
+            log(f"{n}: updated to {spec.repo}@{commit[:7]} ({len(files)} files); the next sync publishes it")
+            changed += 1
+        src.set(n, spec.repo, spec.ref, path, commit, U)
+        src.save()
+    if changed:
+        hist.commit("update " + ", ".join(a.names or []) if a.names else "skill update")
+    return 0
+
+
+def cmd_skill_source(a) -> int:
+    """Record (or with --clear forget) where a skill comes from, for `skill check/update`."""
+    cfg = load_user_config()
+    src = srcmod.Sources()
+    if a.clear:
+        src.drop(a.name)
+        src.save()
+        log(f"{a.name}: source forgotten")
+        return 0
+    if not a.spec:
+        rec = src.get(a.name)
+        print(f"{a.name}: " + (f"{rec['repo']} path={rec.get('path')!r} commit={rec.get('commit')}" if rec else "no source"))
+        return 0
+    spec = srcmod.parse_spec(a.spec)
+    if spec.skill is None and spec.path is None:
+        spec.skill = a.name
+    store = _store_dir(cfg)
+    if a.name not in store.names():
+        raise SmsyncError(f"{a.name!r} is not in the store")
+    name, commit, path, files = srcmod.fetch(spec)
+    if name != a.name:
+        raise SmsyncError(f"{spec.label()} is a skill named {name!r}, not {a.name!r}")
+    same = srcmod.digests(files) == store.scan(a.name)
+    # matching content: up to date at that commit. Otherwise the local copy counts as unmodified
+    # (base = local) and the next `skill update` replaces it with the upstream version.
+    src.set(a.name, spec.repo, spec.ref, path, commit if same else None, store.scan(a.name))
+    src.save()
+    log(f"{a.name}: source {spec.repo} ({path or 'repository root'})" + ("" if same else "; differs from upstream, `smsync skill update` will fetch it"))
+    return 0
+
+
+def _view_file(a, cfg) -> tuple[Path, str | None]:
+    """(file, table) holding the [global] or the project view settings."""
+    if getattr(a, "project", None):
+        root = _resolve_project(a.project)
+        return root / PROJECT_FILE, None
+    return cfg.path, "global"
+
+
+def cmd_skill_off(a, on: bool = False) -> int:
+    cfg = load_user_config()
+    path, table = _view_file(a, cfg)
+    cur = tomledit.get_list(path, table, "exclude")
+    if on:
+        if a.name not in cur:
+            hits = [p for p in cur if __import__("fnmatch").fnmatch(a.name, p)]
+            if hits:
+                raise SmsyncError(f"{a.name} is hidden by the pattern(s) {hits} in `exclude` of {path}; edit them")
+            log(f"{a.name} is not off in {path}")
+            return 0
+        new = [x for x in cur if x != a.name]
+    else:
+        if a.name in cur:
+            log(f"{a.name} is already off in {path}")
+            return 0
+        new = cur + [a.name]
+    tomledit.set_list(path, table, "exclude", new)
+    where = "this project" if table is None else "your personal view"
+    log(f"{a.name}: {'on' if on else 'off'} in {where} ({path}); applied on the next sync")
+    return 0
+
+
+def cmd_skill_on(a) -> int:
+    return cmd_skill_off(a, on=True)
+
+
+def cmd_group_off(a, on: bool = False) -> int:
+    cfg = load_user_config()
+    path, table = _view_file(a, cfg)
+    groups = tomledit.get_list(path, table, "groups")
+    if a.name not in groups:
+        raise SmsyncError(f"{a.name!r} is not one of the groups {groups} in {path}")
+    if not on and groups and groups[0] == a.name:
+        raise SmsyncError(f"{a.name!r} is the first group (it owns new skills) and cannot be turned off")
+    cur = tomledit.get_list(path, table, "disabled_groups")
+    new = [g for g in cur if g != a.name] if on else (cur if a.name in cur else cur + [a.name])
+    if new == cur:
+        log(f"group {a.name} is already {'on' if on else 'off'} in {path}")
+        return 0
+    tomledit.set_list(path, table, "disabled_groups", new)
+    log(
+        f"group {a.name}: {'on' if on else 'off'} in {path}; its skills "
+        + ("come back" if on else "stay in the store but leave this view")
+        + " on the next sync"
+    )
+    return 0
+
+
+def cmd_group_on(a) -> int:
+    return cmd_group_off(a, on=True)
+
+
+def cmd_group_delete(a) -> int:
+    cfg = load_user_config()
+    hub = _backend(cfg)
+    g = _groups_by_name(hub).get(a.name)
+    if g is None:
+        raise SmsyncError(f"group {a.name!r} does not exist")
+    users = [v.label for v in _views(cfg) if a.name in v.groups]
+    if users and not a.yes:
+        raise SmsyncError(f"group {a.name!r} is used by {users}; remove it there first (or pass --yes)")
+    hub.delete_group(g["id"])
+    log(f"deleted group {a.name} (skills in no other group leave the store on the next sync, with backups)")
+    return 0
+
+
+def cmd_import_skills(a) -> int:
+    cfg = load_user_config()
+    gv = cfg.global_view()
+    if gv is None:
+        raise SmsyncError("[global] has no groups (or mode = off): there is no personal view to import into")
+    items = importer.scan(gv, cfg.store_dir, cfg.exclude_files, [Path(p) for p in a.from_dir or []])
+    if not items:
+        log("nothing to import: no skills outside SMsync in " + ", ".join(str(p) for _k, p, _r in agents.skill_sources() if p.is_dir()))
+        return 0
+    interactive = sys.stdin.isatty() and not a.dry_run
+    for it in items.values():
+        importer.choose(it, a.prefer, interactive)
+    lines = importer.describe(items)
+    if not lines:
+        log("nothing to import: every skill found is already managed by SMsync")
+        return 0
+    print("\n".join(lines))
+    todo = [it for it in items.values() if it.chosen and not it.skip and not all(c.kind == "store" for c in it.copies)]
+    if a.dry_run or not todo:
+        log("dry run: nothing changed" if a.dry_run else "nothing to do")
+        return 0
+    if not a.yes:
+        if not sys.stdin.isatty():
+            log("not a terminal: pass --yes to import (or --dry-run to only look)")
+            return 1
+        if not _confirm(f"import {len(todo)} skill(s) into {gv.dir} (originals are backed up)?"):
+            return 1
+    n = importer.apply(items, gv, cfg.store_dir, cfg.exclude_files, History(cfg.store_dir, cfg.history), srcmod.Sources())
+    log(f"imported {n} skill(s)")
+    _sync_now(cfg)
+    return 0
+
+
+def _sync_now(cfg) -> None:
+    """Run one cycle now if no daemon holds the lock; otherwise the service picks the change up."""
+    try:
+        lock = _lock()
+    except SmsyncError:
+        log("the service is running and picks this up within a cycle")
+        return
+    try:
+        s = _syncer(cfg, _backend(cfg), debounce=False)
+        acts = s.cycle()
+        log(f"synced: {len(acts)} change(s)")
+    finally:
+        del lock
 
 
 def cmd_service(a) -> int:
@@ -809,9 +1094,13 @@ def cmd_doctor(a) -> int:
     check("config", _cfg)
     if cfg is None:
         return 1
-    hub = _hub(cfg)
-    check("hub reachable", lambda: f"{cfg.hub_url} ({hub.public_config().get('version', '?')})")
-    check("credentials", lambda: f"{len(hub.list_skills())} skills visible")
+    hub = _backend(cfg)
+    if cfg.local:
+        check("mode", lambda: f"local ({config_dir() / 'mcp.json'})")
+        check("skills", lambda: f"{len(hub.list_skills())} in local groups")
+    else:
+        check("hub reachable", lambda: f"{cfg.hub_url} ({hub.public_config().get('version', '?')})")
+        check("credentials", lambda: f"{len(hub.list_skills())} skills visible")
     groups: dict = {}
 
     def _groups():
@@ -824,7 +1113,7 @@ def cmd_doctor(a) -> int:
         def _v(v=v):
             missing = [g for g in v.groups if g not in groups]
             if missing:
-                raise SmsyncError(f"groups missing on hub: {missing}")
+                raise SmsyncError(f"groups missing: {missing} (smsync group create NAME)")
             if not v.dir.is_dir():
                 raise SmsyncError(f"{v.dir} does not exist (it will be created on first sync)")
             return f"{v.dir} <- {','.join(v.groups)} ({v.mode}, {v.materialize})"
@@ -840,7 +1129,10 @@ def cmd_doctor(a) -> int:
             )
         return f"${cfg.mcp_env_var} set"
 
-    check("MCP key for clients", _key)
+    if not cfg.local:
+        check("MCP key for clients", _key)
+    if cfg.gateway:
+        check("gateway", lambda: _gateway_probe(cfg))
     check("service", service.status)
     return 0 if ok else 1
 
@@ -849,14 +1141,17 @@ def cmd_doctor(a) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="smsync",
-        description="Sync agent skills and MCP client configs across machines and projects through MCPHub.",
+        description=(
+            "SMsync: one place for your AI agents' skills and MCP servers - local groups, two-way sync, "
+            "one MCP gateway; connect an MCPHub to share them across machines."
+        ),
     )
     ap.add_argument("-V", "--version", action="version", version=f"smsync {__version__}")
     ap.add_argument("-v", "--verbose", action="store_true")
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
 
-    p = sub.add_parser("init", help="create the user config")
-    p.add_argument("--hub", help="MCPHub base URL")
+    p = sub.add_parser("init", help="create the user config (local mode, or --hub URL)")
+    p.add_argument("--hub", help="MCPHub base URL (default: local mode, no hub)")
     p.add_argument("--group", default="common", help="group for personal skills (default: common)")
     p.add_argument("--force", action="store_true")
     p.set_defaults(fn=cmd_init)
@@ -916,13 +1211,25 @@ def build_parser() -> argparse.ArgumentParser:
     p = pj.add_parser("list", help="list registered projects")
     p.set_defaults(fn=cmd_project_list)
 
-    gp = sub.add_parser("group", help="MCPHub groups").add_subparsers(dest="sub", required=True)
+    gp = sub.add_parser("group", help="groups: list, create, bind MCP servers, turn off in a view").add_subparsers(dest="sub", required=True)
     p = gp.add_parser("list")
     p.set_defaults(fn=cmd_group_list)
     p = gp.add_parser("create")
     p.add_argument("name")
-    p.add_argument("--delivery", default="off", choices=["both", "tools", "native", "off"])
+    p.add_argument("--delivery", default="off", choices=["both", "tools", "native", "off"], help="hub only")
     p.set_defaults(fn=cmd_group_create)
+    p = gp.add_parser("delete", help="delete a group (its skills stay in their other groups)")
+    p.add_argument("name")
+    p.add_argument("--yes", action="store_true", help="even if a view uses it")
+    p.set_defaults(fn=cmd_group_delete)
+    for verb, fn, txt in (
+        ("off", cmd_group_off, "hide a group's skills in a view (they stay in the store)"),
+        ("on", cmd_group_on, "show a group's skills again"),
+    ):
+        p = gp.add_parser(verb, help=txt)
+        p.add_argument("name")
+        p.add_argument("--project", nargs="?", const=".", help="in this project's view instead of [global]")
+        p.set_defaults(fn=fn)
     p = gp.add_parser("bind", help="add an MCP server to a group or change its tool whitelist")
     p.add_argument("group")
     p.add_argument("server")
@@ -956,9 +1263,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("skill", help="skills: add, install, list, change groups").add_subparsers(
         dest="sub", required=True
     )
-    p = sp.add_parser("add", help="import a skill from GitHub/skills.sh and publish it to a group")
-    p.add_argument("spec", help="OWNER/REPO[@SKILL], a skills.sh URL or a GitHub directory URL")
-    p.add_argument("--group", help="target group (default: the primary group of [global])")
+    p = sp.add_parser("add", help="add a skill from GitHub/skills.sh to a group (its source is recorded)")
+    p.add_argument("spec", help="OWNER/REPO[@SKILL], a skills.sh URL or a GitHub URL")
+    p.add_argument("--group", help="target group (default: the first group of [global])")
     p.add_argument(
         "--allow-binary",
         action="store_true",
@@ -968,15 +1275,45 @@ def build_parser() -> argparse.ArgumentParser:
     p = sp.add_parser("install", help="copy the smsync skill into your skills dir")
     p.add_argument("--dir", help="skills dir (default: [global] dir or ~/.agents/skills)")
     p.set_defaults(fn=cmd_skill_install)
-    p = sp.add_parser("list", help="hub skills with their groups and the local views showing them")
+    p = sp.add_parser("list", help="skills with their groups, the views showing them and their source")
     p.add_argument("--all", action="store_true", help="also skills no local view shows")
     p.set_defaults(fn=cmd_skill_list)
-    p = sp.add_parser("groups", help="add/remove a skill to/from hub groups")
+    p = sp.add_parser("check", help="look for newer versions of skills with a recorded source")
+    p.add_argument("name", nargs="?")
+    p.set_defaults(fn=cmd_skill_check)
+    p = sp.add_parser("update", help="update skills from their source (local edits are never overwritten silently)")
+    p.add_argument("names", nargs="*")
+    p.add_argument("--force", action="store_true", help="replace local edits too (they stay in the history)")
+    p.set_defaults(fn=cmd_skill_update)
+    p = sp.add_parser("source", help="show, set or --clear where a skill comes from")
+    p.add_argument("name")
+    p.add_argument("spec", nargs="?", help="OWNER/REPO[@SKILL], a skills.sh URL or a GitHub URL")
+    p.add_argument("--clear", action="store_true")
+    p.set_defaults(fn=cmd_skill_source)
+    for verb, fn, txt in (
+        ("off", cmd_skill_off, "hide a skill in a view without deleting it (adds it to `exclude`)"),
+        ("on", cmd_skill_on, "show a skill again"),
+    ):
+        p = sp.add_parser(verb, help=txt)
+        p.add_argument("name")
+        p.add_argument("--project", nargs="?", const=".", help="in this project's view instead of [global]")
+        p.set_defaults(fn=fn)
+    p = sp.add_parser("groups", help="add/remove a skill to/from groups")
     p.add_argument("name")
     p.add_argument("--add", action="append", metavar="GROUP")
     p.add_argument("--remove", action="append", metavar="GROUP")
     p.add_argument("--yes", action="store_true", help="allow leaving the skill in no group")
     p.set_defaults(fn=cmd_skill_groups)
+
+    ip = sub.add_parser("import", help="collect skills / MCP servers already set up in your agents").add_subparsers(
+        dest="sub", required=True
+    )
+    p = ip.add_parser("skills", help="move skills from agent skill dirs into SMsync (dedupe, choose on conflict)")
+    p.add_argument("--from", dest="from_dir", action="append", metavar="DIR", help="also scan this skills dir")
+    p.add_argument("--prefer", help="resolve differing copies: newest, store, or an agent name (e.g. claude)")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--yes", "-y", action="store_true")
+    p.set_defaults(fn=cmd_import_skills)
 
     p = sub.add_parser("history", help="version history of the skills in the store")
     p.add_argument("skill", nargs="?", help="only this skill")

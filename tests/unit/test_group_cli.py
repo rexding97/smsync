@@ -12,7 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fakehub import FakeHub
 
-from smsync.cli import _skill_import_url, main
+from smsync.cli import main
+from smsync.sources import Sources, parse_spec
 from smsync.config import write_user_config
 from smsync.util import SmsyncError
 
@@ -135,56 +136,71 @@ class SkillAddTests(CliBase):
         super().setUp()
         self.common = self.hub.add_group("common")
         self.work = self.hub.add_group("work")
-        self.hub.add_import("https://skills.sh/acme/tools/demo", "demo", self.skill_files("demo"))
-        self.hub.add_import("https://skills.sh/acme/tools/other", "other", self.skill_files("other"))
-        self.hub.add_import(
-            "https://skills.sh/acme/tools/fonts", "fonts", {**self.skill_files("fonts"), "font.ttf": b"\x00\x01\xff"}
-        )
-        self.hub.add_import("https://skills.sh/acme/tools/mismatch", "wrong", self.skill_files("wrong"))
+        self.sources = {
+            ("acme/tools", "demo"): ("demo", self.skill_files("demo")),
+            ("acme/tools", "other"): ("other", self.skill_files("other")),
+            ("acme/tools", "fonts"): ("fonts", {**self.skill_files("fonts"), "font.ttf": b"\x00\x01\xff"}),
+            ("acme/tools", "mismatch"): ("wrong", self.skill_files("wrong")),
+        }
+        self.fetched = []
 
-    def test_import_url_parser(self):
-        self.assertEqual(_skill_import_url("acme/tools@demo"), ("https://skills.sh/acme/tools/demo", "demo"))
-        self.assertEqual(_skill_import_url("acme/tools"), ("https://skills.sh/acme/tools/tools", "tools"))
-        self.assertEqual(
-            _skill_import_url("https://skills.sh/acme/tools/demo"), ("https://skills.sh/acme/tools/demo", "demo")
-        )
-        self.assertEqual(
-            _skill_import_url("https://github.com/acme/repo/tree/main/skills/demo"),
-            ("https://github.com/acme/repo/tree/main/skills/demo", "demo"),
-        )
-        for bad in ("acme", "acme/tools@Bad_Name", "https://github.com/acme/repo", "https://example.com/x"):
+        def fake_fetch(spec, commit=None):
+            key = (spec.repo, spec.skill)
+            if key not in self.sources:
+                raise SmsyncError(f"no fake source {key}")
+            self.fetched.append(key)
+            name, files = self.sources[key]
+            return name, "a" * 40, f"skills/{spec.skill}", dict(files)
+
+        self.fetch = mock.patch("smsync.cli.srcmod.fetch", side_effect=fake_fetch)
+        self.fetch.start()
+
+    def tearDown(self):
+        self.fetch.stop()
+        super().tearDown()
+
+    def test_spec_parser(self):
+        S = parse_spec
+        self.assertEqual((S("acme/tools@demo").repo, S("acme/tools@demo").skill), ("acme/tools", "demo"))
+        self.assertEqual(S("acme/tools").skill, None)
+        self.assertEqual(S("https://skills.sh/acme/tools/demo").skill, "demo")
+        g = S("https://github.com/acme/repo/tree/main/skills/demo")
+        self.assertEqual((g.repo, g.ref, g.path, g.skill), ("acme/repo", "main", "skills/demo", "demo"))
+        self.assertEqual(S("https://github.com/acme/repo").repo, "acme/repo")
+        for bad in ("acme", "acme/../x", "https://example.com/x", "https://skills.sh/acme"):
             with self.assertRaises(SmsyncError):
-                _skill_import_url(bad)
+                S(bad)
 
-    def test_add_publishes_to_requested_group(self):
+    def test_add_publishes_to_requested_group_and_records_source(self):
         rc, _, err = self.run_cli(["skill", "add", "acme/tools@demo", "--group", "work"])
         self.assertEqual(rc, 0, err)
         sk = self.hub.by_name("demo")
         self.assertEqual(sk["groupIds"], [self.work["id"]])
         self.assertTrue(sk["enabled"])
         self.assertFalse(sk["global"])
-        self.assertIn("import https://skills.sh/acme/tools/demo", self.hub.calls)
+        rec = Sources().get("demo")
+        self.assertEqual((rec["repo"], rec["path"], rec["commit"]), ("acme/tools", "skills/demo", "a" * 40))
 
     def test_add_defaults_to_global_primary_group(self):
         rc, _, err = self.run_cli(["skill", "add", "acme/tools@other"])
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.hub.by_name("other")["groupIds"], [self.common["id"]])
 
-    def test_add_refuses_existing_skill_without_calling_import(self):
+    def test_add_refuses_existing_skill(self):
         self.hub.put_skill("demo", self.skill_files("demo"), groups=[self.common["id"]])
-        self.hub.calls.clear()
+        n = len(self.hub.skills)
         rc, _, err = self.run_cli(["skill", "add", "acme/tools@demo"])
         self.assertEqual(rc, 1)
         self.assertIn("already exists", err)
-        self.assertFalse(any(c.startswith("import ") for c in self.hub.calls))
+        self.assertEqual(len(self.hub.skills), n)
 
-    def test_add_refuses_name_mismatch_and_rolls_back(self):
+    def test_add_refuses_name_mismatch(self):
         rc, _, err = self.run_cli(["skill", "add", "acme/tools@mismatch"])
         self.assertEqual(rc, 1)
-        self.assertIn("expected", err)
+        self.assertIn("named 'wrong'", err)
         self.assertIsNone(self.hub.by_name("wrong"))
 
-    def test_add_refuses_binary_files_and_rolls_back_unless_allowed(self):
+    def test_add_refuses_binary_files_unless_allowed(self):
         rc, _, err = self.run_cli(["skill", "add", "acme/tools@fonts"])
         self.assertEqual(rc, 1)
         self.assertIn("binary files", err)
@@ -193,13 +209,13 @@ class SkillAddTests(CliBase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.hub.by_name("fonts")["groupIds"], [self.common["id"]])
 
-    def test_add_unknown_group_or_url_fails(self):
+    def test_add_unknown_group_or_source_fails(self):
         rc, _, err = self.run_cli(["skill", "add", "acme/tools@demo", "--group", "nope"])
         self.assertEqual(rc, 1)
         self.assertIn("does not exist", err)
         rc, _, err = self.run_cli(["skill", "add", "acme/unknown@demo"])
         self.assertEqual(rc, 1)
-        self.assertIn("no fake import source", err)
+        self.assertIn("no fake source", err)
 
 
 if __name__ == "__main__":

@@ -563,3 +563,34 @@ def get(key: str) -> Agent:
         from .util import SmsyncError
 
         raise SmsyncError(f"unknown agent {key!r}; known: {', '.join(AGENTS)}") from None
+
+
+# Skill dirs some agents used to read (or still read besides ~/.agents/skills). `smsync import`
+# collects skills from those that exist on this machine. The agents listed here read
+# ~/.agents/skills today, so after the import the copies there would only be duplicates.
+LEGACY_SKILL_DIRS: list[tuple[str, Callable[[], Path]]] = [
+    ("codex", env_home("CODEX_HOME", "~/.codex", "skills")),
+    ("kimi", env_home("KIMI_CODE_HOME", "~/.kimi-code", "skills")),
+    ("opencode", home(".config", "opencode", "skills")),
+    ("cursor", home(".cursor", "skills")),
+    ("gemini", home(".gemini", "skills")),
+    ("copilot", home(".copilot", "skills")),
+]
+
+
+def skill_sources() -> list[tuple[str, Path, bool]]:
+    """(agent key, skill dir, reads ~/.agents/skills too) for every skill dir smsync knows of."""
+    out: list[tuple[str, Path, bool]] = []
+    seen: set[str] = set()
+    for k, a in AGENTS.items():
+        if a.user_skills:
+            p = a.user_skills()
+            if str(p) not in seen:
+                seen.add(str(p))
+                out.append((k, p, False))
+    for k, fn in LEGACY_SKILL_DIRS:
+        p = fn()
+        if str(p) not in seen:
+            seen.add(str(p))
+            out.append((k, p, AGENTS[k].user_skills is None))
+    return out
