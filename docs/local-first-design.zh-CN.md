@@ -140,7 +140,7 @@ backend = "local"          # local | hub；init 默认 local，hub connect 后�
   - agent 配置形状与现在 Hub 模式相同（URL），30+ agent 的写法全部复用；本地无 key 时去掉 Authorization 头（`entry_for` 支持 `env_var=None`）。
   - 一套 server 进程被所有 agent 会话共用。
 - `smsync mcp serve <group>`：stdio 版本，同一核心，给不开 daemon 的场景。
-- 端口：公开默认值待定（避开常见端口）；本机按登记规则用 50008，并更新 `~/software/SERVICES.md`。
+- 端口：默认 27027（见决定记录）；可在 `[mcp] port` 修改。
 
 ### 5.3 协议实现（标准库，零依赖）
 
@@ -191,7 +191,7 @@ Trae、Qoder、Antigravity、Junie、OpenHands 现在因"header 不能读环境�
 再定（2026-12-18）：
 
 - `mcp.json` 放 `~/.config/smsync/mcp.json`（600，不进 store 的 git 历史）；每次经 `mcp add/remove`、`import mcp` 修改前在 `backups/` 留副本。项目 `smsync.toml` 只引用分组，不放 server 定义；项目专用 server 定义在用户 `mcp.json` 并绑定到项目分组。（以后可选：项目内不含密钥的 `.smsync/mcp.json`，第一版不做。）
-- 公开默认端口：32768 以下的不常见数字（避开 Linux 32768–60999、macOS 49152–65535 的临时端口范围，也避开 MCPHub 3000、1MCP 3050），实现时查 IANA 注册表核实后定。端口占用时报错并提示改 `[mcp] port` 后重跑 `clients write`，不自动换端口。本机配置为 50008 并登记 `SERVICES.md`。
+- 公开默认端口：32768 以下的不常见数字（避开 Linux 32768–60999、macOS 49152–65535 的临时端口范围，也避开 MCPHub 3000、1MCP 3050），实现时查 IANA 注册表核实后定。端口占用时报错并提示改 `[mcp] port` 后重跑 `clients write`，不自动换端口。最终选定 27027（IANA 未分配）。
 - `import` 冲突（同名不同内容）：不按修改时间自动选（复制、clone、解压会重置 mtime）。终端交互时逐个列出来源 agent、修改时间、差异文件让用户选；非交互时跳过并原地保留、在结果中列出，`--prefer newest|<agent>` 统一处理。落选版本先依次提交进 store 的 git 历史、最后提交选中版本，事后可 `smsync history` / `smsync restore` 换回。
 
 当前无待决问题。
