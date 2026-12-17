@@ -473,6 +473,13 @@ class Gateway:
     def group_names(self) -> list[str]:
         return sorted(self.groups)
 
+    def describe(self) -> str:
+        """'groups: a, b' plus the hub in hybrid mode (whose groups are served too, by name)."""
+        text = f"local groups: {', '.join(self.group_names()) or '-'}"
+        if self.hub:
+            text += f"; hub: {self.hub[0]} (its groups are served as well)"
+        return text
+
     def _members(self, group: str) -> list[tuple[Upstream, Any]]:
         """(upstream, tool whitelist or None) for a group; KeyError if the group is unknown."""
         out: list[tuple[Upstream, Any]] = []
@@ -645,15 +652,18 @@ class _Handler(BaseHTTPRequestHandler):
             if body is None
             else (json.dumps(body, ensure_ascii=False).encode() if not isinstance(body, bytes) else body)
         )
-        self.send_response(code)
-        for k, v in (headers or {}).items():
-            self.send_header(k, v)
-        if body is not None:
-            self.send_header("Content-Type", "application/json" if not isinstance(body, bytes) else "text/plain")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        if data:
-            self.wfile.write(data)
+        try:
+            self.send_response(code)
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            if body is not None:
+                self.send_header("Content-Type", "application/json" if not isinstance(body, bytes) else "text/plain")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if data:
+                self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):  # the client went away; nothing to answer
+            self.close_connection = True
 
     def _allowed(self, token: bool = True) -> bool:
         host = (self.headers.get("Host") or "").lower()
@@ -674,9 +684,7 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") == "/healthz":
             if not self._allowed(token=False):
                 return
-            self._send(
-                200, f"ok smsync {__version__}; groups: {', '.join(self.gateway.group_names()) or '-'}\n".encode()
-            )
+            self._send(200, f"ok smsync {__version__}; {self.gateway.describe()}\n".encode())
             return
         if not self._allowed():
             return
@@ -740,8 +748,7 @@ class HttpGateway:
     def start(self) -> None:
         self.thread.start()
         self.reaper.start()
-        groups = ", ".join(self.gateway.group_names()) or "-"
-        log(f"[gateway] serving http://127.0.0.1:{self.port}/mcp/<group> (groups: {groups})")
+        log(f"[gateway] serving http://127.0.0.1:{self.port}/mcp/<group> ({self.gateway.describe()})")
 
     def _reap(self) -> None:
         while True:

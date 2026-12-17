@@ -349,15 +349,60 @@ class CliTests(Tmp):
             with mock.patch("builtins.input", side_effect=AssertionError("asked although nothing changes")):
                 self.assertEqual(main(["clients", "write", "--user"]), 0)
 
-    def test_claude_dry_run_reports_an_existing_entry(self):
+    def test_claude_dry_run_reports_an_entry_defined_elsewhere(self):
         ok = mock.Mock(returncode=0)
         with (
             mock.patch("shutil.which", return_value="/bin/claude"),
+            mock.patch("smsync.clients._claude_user_entry", return_value=None),
             mock.patch("subprocess.run", return_value=ok) as run,
         ):
             res = clients.write_user(["claude"], "https://h", ["g"], "V", "smsync", dry=True)
         self.assertEqual(res[0][2], "exists")
         self.assertEqual(run.call_args[0][0][:3], ["claude", "mcp", "get"])  # looked, never added
+
+    def _claude(self, existing, dry=False, add_rc=0):
+        cfgdir = self.root / "claudecfg"
+        cfgdir.mkdir(exist_ok=True)
+        servers = {"smsync": existing} if existing is not None else {}
+        (cfgdir / ".claude.json").write_text(json.dumps({"mcpServers": servers}))
+        calls = []
+
+        def run(cmd, **kw):
+            calls.append(cmd)
+            rc = add_rc if cmd[2] == "add-json" and len(calls) == 2 else 0
+            return mock.Mock(returncode=rc, stderr="boom", stdout="")
+
+        with (
+            mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfgdir)}),
+            mock.patch("shutil.which", return_value="/bin/claude"),
+            mock.patch("subprocess.run", side_effect=run),
+        ):
+            try:
+                res = clients.write_user(["claude"], "http://127.0.0.1:1", ["g"], None, "smsync", dry=dry)[0][2]
+            except Exception as e:
+                res = e
+        return res, calls
+
+    def test_claude_entry_pointing_elsewhere_is_replaced(self):
+        old = {"type": "http", "url": "http://hub/mcp/g", "headers": {"Authorization": "Bearer ${V}"}}
+        res, calls = self._claude(old, dry=True)
+        self.assertEqual((res, calls), ("would update", []))
+        res, calls = self._claude(old)
+        self.assertEqual(res, "updated")
+        self.assertEqual([c[2] for c in calls], ["remove", "add-json"])
+        self.assertEqual(json.loads(calls[1][-1])["url"], "http://127.0.0.1:1/mcp/g")
+
+    def test_claude_same_entry_is_unchanged(self):
+        new = clients.make_entry(clients._mcp("claude"), "smsync", "http://127.0.0.1:1/mcp/g", None)
+        res, calls = self._claude(new)
+        self.assertEqual((res, calls), ("unchanged", []))
+
+    def test_claude_failed_add_puts_the_old_entry_back(self):
+        old = {"type": "http", "url": "http://hub/mcp/g"}
+        res, calls = self._claude(old, add_rc=1)
+        self.assertIsInstance(res, Exception)
+        self.assertEqual([c[2] for c in calls], ["remove", "add-json", "add-json"])
+        self.assertEqual(json.loads(calls[2][-1]), old)
 
     def test_skill_install_uses_bundled_skill(self):
         with redirect_stdout(StringIO()):

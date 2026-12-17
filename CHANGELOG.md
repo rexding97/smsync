@@ -16,6 +16,11 @@ Connect an MCPHub when you need several machines.
 - `smsync history NAME --hub`, `smsync restore NAME REV --hub`: the hub's revision history of a
   skill.
 - Hub revision times are shown in local time.
+- `clients write --user` now updates Claude Code's user-scope entries when they point elsewhere
+  (e.g. from the hub to the gateway); if re-adding fails, the old entry is put back. Identical
+  entries report `unchanged`.
+- The gateway's `/healthz` and start log name the hub in hybrid mode; a client hanging up mid-answer
+  no longer prints a traceback.
 - README and the bundled skill now describe SMsync as a local manager first, with MCPHub for
   several machines.
 
