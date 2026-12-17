@@ -98,6 +98,14 @@ uv tool install git+https://github.com/rexding97/smsync   # 最新开发版
 
 也可以直接对你的 Agent 说：“读一下 https://github.com/rexding97/smsync/blob/main/skills/smsync/SKILL.md ，帮我装好 smsync”。
 
+给 Agent 装上 smsync skill（它知道怎么安装和使用 SMsync）：
+
+```bash
+/plugin install smsync --marketplace rexding97/smsync   # Claude Code（2.1.275+）
+# 或：/plugin marketplace add rexding97/smsync，再 /plugin install smsync@smsync
+npx skills add rexding97/smsync                         # 任意 Agent，经 skills.sh
+```
+
 ## 快速开始
 
 ```bash

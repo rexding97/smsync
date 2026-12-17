@@ -21,6 +21,8 @@ Connect an MCPHub when you need several machines.
   entries report `unchanged`.
 - The gateway's `/healthz` and start log name the hub in hybrid mode; a client hanging up mid-answer
   no longer prints a traceback.
+- Claude Code plugin marketplace: `/plugin install smsync --marketplace rexding97/smsync`
+  (`.claude-plugin/`); also `npx skills add rexding97/smsync`.
 - README and the bundled skill now describe SMsync as a local manager first, with MCPHub for
   several machines.
 
