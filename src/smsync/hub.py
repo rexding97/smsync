@@ -172,6 +172,10 @@ class Hub:
     def list_skills(self) -> list[dict]:
         return self._call("GET", "/api/skills") or []
 
+    def import_skill(self, url: str) -> dict:
+        """Import a skill from a skills.sh URL or GitHub directory URL; starts unpublished."""
+        return self._call("POST", "/api/skills", {"url": url})
+
     def upload_skill(self, name: str, files: dict[str, bytes]) -> dict:
         boundary = "----smsync" + uuid.uuid4().hex
         head = (
@@ -200,12 +204,16 @@ class Hub:
             raise BinaryFile(path)
         raise HubError(f"unexpected file payload for {path}: keys={sorted(d)}")
 
+    # ------------------------------------------------------------ servers
+    def list_servers(self) -> list[dict]:
+        return self._call("GET", "/api/servers") or []
+
     # ------------------------------------------------------------ groups
     def list_groups(self) -> list[dict]:
         return self._call("GET", "/api/groups") or []
 
     def create_group(
-        self, name: str, description: str = "", skills_delivery: str = "both", instructions: str | None = None
+        self, name: str, description: str = "", skills_delivery: str = "off", instructions: str | None = None
     ) -> dict:
         body: dict[str, Any] = {
             "name": name,

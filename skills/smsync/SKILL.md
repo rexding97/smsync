@@ -3,7 +3,7 @@ name: smsync
 description: Set up and operate smsync, which syncs agent skills and MCP client configs across machines and projects through a self-hosted MCPHub. Use when the user wants to install smsync, connect a new machine or project to MCPHub, share or sync skills between AI agents (Claude Code, Codex, Cursor, Copilot, Gemini CLI, Kimi Code, OpenCode, Qwen Code, Kiro, CodeBuddy, Trae, Qoder and more), give a project its own skills or MCP servers via an MCPHub group, or troubleshoot skill sync. Triggers include "smsync", "MCPHub skills", "sync my skills", "同步 skill", "新电脑接入", "项目接入 MCPHub", "skill 没同步".
 ---
 
-# smsync - skill & MCP sync through MCPHub
+# SMsync - skill & MCP sync through MCPHub
 
 smsync projects MCPHub **groups** onto local skill directories and keeps everything in two-way
 sync. It also writes MCP client configs that point 30+ AI agents (Claude Code, Codex, Cursor, Copilot, ...) at those
@@ -60,7 +60,7 @@ smsync --version
 smsync init --hub https://mcphub.example.com      # writes ~/.config/smsync/config.toml
 smsync login                                      # asks username/password, creates a per-machine
                                                   # hub key (access: all); the password is NOT stored
-smsync group create common                        # only if the group does not exist yet
+smsync group create common                        # only if the group does not exist yet (skillsDelivery=off)
 smsync sync --dry-run                             # review
 smsync sync                                       # first sync
 smsync skill install                              # put this skill into ~/.agents/skills (it then syncs too)
@@ -104,17 +104,31 @@ On another machine that clones the repo: `smsync project add` then `smsync key e
 group's MCP instructions, which clients add to the system prompt), `include` / `exclude` globs,
 `[clients]`.
 
-To give a project MCP servers, add them to its primary group in the MCPHub web UI; every
-machine picks them up through the `smsync` entry in the project's client configs (shared groups
+To give a project MCP servers (or change a group's tool whitelist) from the CLI:
+
+```bash
+smsync group bind <group> <server> [--tools tool1,tool2|all]
+smsync group unbind <group> <server>
+smsync group list                              # servers, tool counts, skillsDelivery
+```
+
+Groups smsync creates start with `skillsDelivery = "off"` (skills are synced as files). Groups
+are shared: binding a server or narrowing its tools affects every view, machine and agent that
+uses that group. If you prefer the MCPHub web UI, add the server to the group there — every
+machine picks it up through the `smsync` entry in the project's client configs (shared groups
 get `smsync-<group>` entries).
 
 ## 5. Daily use
 
 - Edit, add or delete skills in any view; the service syncs within ~40 s and every other view
   and machine showing the skill follows.
+- Import a skill from GitHub/skills.sh: `smsync skill add OWNER/REPO[@SKILL] [--group G]`
+  (binary files are refused unless `--allow-binary`).
 - Share a skill with a project: `smsync skill groups <skill> --add <shared-group>` and make sure
   the project's `groups` include that group.
 - Move a skill out of the personal view: `smsync skill groups <skill> --remove common`.
+- Change a project's MCP servers: `smsync group bind <group> <server> [--tools ...]`,
+  `smsync group unbind <group> <server>`; `smsync group list` shows the result.
 - Edits made in the MCPHub web UI come back down automatically.
 - `smsync status`, `smsync doctor`, `smsync skill list`, `smsync group list`, `smsync project list`.
 - History: `smsync history [skill] [-p]` (who changed what, from which host);
@@ -131,6 +145,8 @@ get `smsync-<group>` entries).
 | `SKILL.md 'name' ... must equal the directory name` | Fix the frontmatter `name:` or rename the directory. |
 | `binary files exist only on the hub` | The hub API does not serve binary file content; copy the file into the skill dir, then sync. |
 | `group ... does not exist` | `smsync group create <name>` |
+| `skill contains binary files ...` | The hub cannot serve binary files to other machines; remove them, or pass `--allow-binary` to publish anyway. |
+| `server '...' is not registered` / `has no tools` | `smsync group list` / the MCPHub UI shows the registered servers and their tools. |
 | Client cannot connect / 401 on `/mcp/<group>` | `smsync key ensure`, then a new shell (`echo ${SMSYNC_MCP_TOKEN:+set}`), then restart the client. |
 | `another smsync sync/daemon is running` | The service holds the lock; use `smsync service status` or stop it before manual runs. |
 | Wrong edit / want an old version | `smsync history <skill> -p`, then `smsync restore <skill> <rev>` |

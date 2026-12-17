@@ -26,6 +26,8 @@ class FakeHub:
         self.skills: dict[str, dict] = {}  # id -> skill meta
         self.content: dict[str, dict[str, bytes]] = {}
         self.groups: dict[str, dict] = {}
+        self.servers: dict[str, dict] = {}
+        self.import_sources: dict[str, tuple[str, dict[str, bytes]]] = {}
         self.calls: list[str] = []
         self.keys: dict[str, dict] = {}
 
@@ -34,6 +36,13 @@ class FakeHub:
         g = {"id": "g-" + uuid.uuid4().hex[:8], "name": name, "skillsDelivery": "both", "servers": []}
         self.groups[g["id"]] = g
         return g
+
+    def add_server(self, name: str) -> dict:
+        self.servers[name] = {"name": name}
+        return self.servers[name]
+
+    def add_import(self, url: str, name: str, files: dict[str, bytes]) -> None:
+        self.import_sources[url] = (name, files)
 
     def groups_by_name(self) -> dict:
         return {g["name"]: g for g in self.groups.values()}
@@ -73,6 +82,13 @@ class FakeHub:
         ]
         s["version"] = hashlib.sha256(repr(sorted(s["files"], key=lambda f: f["path"])).encode()).hexdigest()
         return dict(s, groupIds=list(s["groupIds"]))
+
+    def import_skill(self, url):
+        self.calls.append(f"import {url}")
+        if url not in self.import_sources:
+            raise HubError(f"no fake import source for {url}", 400)
+        name, files = self.import_sources[url]
+        return self.upload_skill(name, files)
 
     def set_publication(self, skill, **changes):
         self.calls.append(f"publish {skill['name']}")
@@ -115,8 +131,21 @@ class FakeHub:
         self.keys[key["id"]].update(changes)
         return dict(self.keys[key["id"]])
 
+    def list_servers(self):
+        self.calls.append("servers")
+        return [dict(s) for s in self.servers.values()]
+
     def list_groups(self):
         return [dict(g) for g in self.groups.values()]
+
+    def create_group(self, name, description="", skills_delivery="off", instructions=None):
+        self.calls.append(f"create_group {name}")
+        g = self.add_group(name)
+        g["description"] = description
+        g["skillsDelivery"] = skills_delivery
+        if instructions is not None:
+            g["instructions"] = instructions
+        return dict(g)
 
     def update_group(self, gid, **fields):
         self.calls.append(f"group {self.groups[gid]['name']}")

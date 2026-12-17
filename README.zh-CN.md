@@ -1,4 +1,4 @@
-# smsync
+# SMsync
 
 **S**kill & **M**CP **sync**：以自建的 [MCPHub](https://github.com/samanhappy/mcphub) 为中心，
 在多台电脑、多个项目之间同步 AI Agent 的 skill 和 MCP 客户端配置。
@@ -109,7 +109,7 @@ uv tool install git+https://github.com/rexding97/smsync   # 最新开发版
 ```bash
 smsync init --hub https://mcphub.example.com   # 生成 ~/.config/smsync/config.toml
 smsync login                                   # 创建本机 Hub key，不保存密码
-smsync group create common                     # 分组不存在时
+smsync group create common                     # 分组不存在时（默认 skillsDelivery=off）
 smsync sync --dry-run                          # 先看计划
 smsync sync
 smsync service install                         # 后台常驻
@@ -138,6 +138,27 @@ git add smsync.toml .agents .claude .mcp.json .kimi-code/mcp.json opencode.json 
 Codex 只有在项目被信任后才读取项目里的 `.codex/config.toml`（第一次在项目里运行 Codex 时会询问）。
 
 其他电脑 clone 之后执行 `smsync project add && smsync key ensure` 即可。
+
+给项目的分组绑定 MCP server / 配工具白名单，现在不用开网页：
+
+```bash
+smsync group list                              # 分组、server、工具数、skillsDelivery
+smsync group bind my-project siyuan            # 绑定 server（tools=all）
+smsync group bind my-project siyuan --tools search,document,block
+smsync group unbind my-project siyuan
+```
+
+smsync 创建的分组默认 `skillsDelivery = "off"`（skill 以文件方式同步）。分组是共享的：绑定 server
+或收紧工具白名单会影响所有使用该分组的视图、机器和 Agent。
+
+从 GitHub 或 skills.sh 导入 skill 并发布到指定分组：
+
+```bash
+smsync skill add owner/repo@skill --group common   # 也可以直接给 skills.sh 或 GitHub 目录 URL
+```
+
+Hub 会按固定 commit 拉取并校验 `SKILL.md`；smsync 再校验 skill 名称与所有文件是否为文本
+（含二进制文件默认拒绝，加 `--allow-binary` 才继续）。
 
 ## 工作方式
 
@@ -172,6 +193,7 @@ Codex 只有在项目被信任后才读取项目里的 `.codex/config.toml`（�
 调整 skill 的分组（以 Hub 为准，网页上改也可以）：
 
 ```bash
+smsync skill add owner/repo@skill --group common   # 从 GitHub/skills.sh 导入并发布到分组
 smsync skill list                                  # 列出 skill、所属分组、显示它的视图
 smsync skill groups data-pipeline --add ml         # 加入 ml，所有显示 ml 的视图都会出现它
 smsync skill groups data-pipeline --remove common  # 移出 common

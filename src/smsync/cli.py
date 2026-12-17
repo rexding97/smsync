@@ -6,11 +6,13 @@ import argparse
 import fcntl
 import getpass
 import os
+import re
 import socket
 import sys
 import time
 from importlib import resources
 from pathlib import Path
+from urllib.parse import unquote
 
 from . import __version__, agents, clients, service
 from .config import (
@@ -29,7 +31,7 @@ from .config import (
     write_user_config,
 )
 from .history import History
-from .hub import Credentials, Hub, HubError
+from .hub import BinaryFile, Credentials, Hub, HubError
 from .keys import sync_mcp_key_scope, wanted_groups
 from .localfs import valid_name
 from .sync import Syncer
@@ -235,7 +237,7 @@ def cmd_status(a) -> int:
 
 
 # ------------------------------------------------------------------ projects & groups
-def _ensure_group(hub: Hub, name: str, create: bool, delivery: str = "both") -> dict:
+def _ensure_group(hub: Hub, name: str, create: bool, delivery: str = "off") -> dict:
     groups = _groups_by_name(hub)
     if name in groups:
         return groups[name]
@@ -295,19 +297,118 @@ def cmd_project_list(a) -> int:
     return 0
 
 
+def _server_entry_name(entry) -> str:
+    return entry if isinstance(entry, str) else str((entry or {}).get("name") or "")
+
+
+def _tools_label(tools) -> str:
+    return "all" if tools in (None, "all") else str(len(tools))
+
+
+def _parse_tools(spec: str) -> str | list[str]:
+    spec = spec.strip()
+    if spec == "all":
+        return "all"
+    tools = [t.strip() for t in spec.split(",") if t.strip()]
+    if not tools:
+        raise SmsyncError("--tools needs a comma-separated list of tool names, or 'all'")
+    return tools
+
+
+def _server_summary(servers) -> str:
+    out = []
+    for s in servers or []:
+        if isinstance(s, str):
+            out.append(s)
+        else:
+            out.append(f"{_server_entry_name(s)}(tools={_tools_label(s.get('tools'))})")
+    return ",".join(out) or "-"
+
+
 def cmd_group_list(a) -> int:
     cfg = load_user_config()
     hub = _hub(cfg)
     skills = hub.list_skills()
     for g in hub.list_groups():
         n = sum(1 for s in skills if g["id"] in (s.get("groupIds") or []))
-        print(f"{g['name']}\tskills={n}\tservers={len(g.get('servers') or [])}\tdelivery={g.get('skillsDelivery')}")
+        print(
+            f"{g['name']}\tskills={n}\tservers={_server_summary(g.get('servers'))}\tdelivery={g.get('skillsDelivery')}"
+        )
     return 0
 
 
 def cmd_group_create(a) -> int:
     cfg = load_user_config()
     _ensure_group(_hub(cfg), a.name, create=True, delivery=a.delivery)
+    return 0
+
+
+def _server_tool_names(meta: list[dict], server: str) -> set[str]:
+    info = next((s for s in meta if s.get("name") == server), None)
+    names: set[str] = set()
+    for t in (info or {}).get("tools") or []:
+        if isinstance(t, str):
+            names.add(t)
+        elif isinstance(t, dict) and t.get("name"):
+            names.add(str(t["name"]))
+    return names
+
+
+def cmd_group_bind(a) -> int:
+    """Add an MCP server to a group, or change the group's tool whitelist for it."""
+    cfg = load_user_config()
+    hub = _hub(cfg)
+    g = _groups_by_name(hub).get(a.group)
+    if g is None:
+        raise SmsyncError(f"group {a.group!r} does not exist")
+    servers = list(g.get("servers") or [])
+    idx = next((i for i, s in enumerate(servers) if _server_entry_name(s) == a.server), None)
+    meta = [s for s in hub.list_servers() if isinstance(s, dict)]
+    if idx is None:
+        known = {str(s.get("name") or "") for s in meta}
+        if a.server not in known:
+            raise SmsyncError(
+                f"server {a.server!r} is not registered on the hub (known: {', '.join(sorted(known)) or 'none'})"
+            )
+        tools = _parse_tools(a.tools) if a.tools is not None else "all"
+        servers.append({"name": a.server, "tools": tools, "prompts": "all", "resources": "all"})
+        idx = len(servers) - 1
+        verb = "bound"
+    else:
+        if a.tools is None:
+            label = _tools_label(servers[idx].get("tools") if isinstance(servers[idx], dict) else None)
+            log(f"{a.group}: {a.server} is already bound (tools={label}); pass --tools to change the whitelist")
+            return 0
+        if isinstance(servers[idx], str):
+            servers[idx] = {"name": a.server, "tools": "all", "prompts": "all", "resources": "all"}
+        tools = _parse_tools(a.tools)
+        servers[idx]["tools"] = tools
+        verb = "updated"
+    known_tools = _server_tool_names(meta, a.server)
+    if isinstance(tools, list) and known_tools:
+        unknown = [t for t in tools if t not in known_tools]
+        if unknown:
+            raise SmsyncError(
+                f"server {a.server!r} has no tools {', '.join(unknown)} (known: {', '.join(sorted(known_tools))})"
+            )
+    hub.update_group(g["id"], servers=servers)
+    label = _tools_label(servers[idx].get("tools") if isinstance(servers[idx], dict) else None)
+    log(f"{a.group}: {verb} {a.server} (tools={label}); affects every view, machine and agent using this group")
+    return 0
+
+
+def cmd_group_unbind(a) -> int:
+    cfg = load_user_config()
+    hub = _hub(cfg)
+    g = _groups_by_name(hub).get(a.group)
+    if g is None:
+        raise SmsyncError(f"group {a.group!r} does not exist")
+    servers = list(g.get("servers") or [])
+    kept = [s for s in servers if _server_entry_name(s) != a.server]
+    if len(kept) == len(servers):
+        raise SmsyncError(f"server {a.server!r} is not bound to group {a.group!r}")
+    hub.update_group(g["id"], servers=kept)
+    log(f"{a.group}: unbound {a.server}; affects every view, machine and agent using this group")
     return 0
 
 
@@ -595,6 +696,86 @@ def cmd_skill_groups(a) -> int:
     return 0
 
 
+def _skill_import_url(spec: str) -> tuple[str, str]:
+    """Map OWNER/REPO[@SKILL] to a skills.sh URL; pass skills.sh / GitHub directory URLs through.
+
+    Returns (url, expected skill name).
+    """
+    if spec.startswith(("https://skills.sh/", "https://www.skills.sh/")):
+        rest = spec.split("://", 1)[1].split("/", 1)[1].strip("/")
+        parts = [p for p in rest.split("/") if p]
+        if len(parts) != 3:
+            raise SmsyncError("expected a skills.sh URL like https://skills.sh/OWNER/REPO/SKILL")
+        return spec, unquote(parts[2])
+    if spec.startswith("https://github.com/"):
+        parts = [p for p in spec.split("https://github.com/", 1)[1].strip("/").split("/") if p]
+        if len(parts) < 5 or parts[2] != "tree":
+            raise SmsyncError("expected a GitHub directory URL like https://github.com/OWNER/REPO/tree/REF/DIRECTORY")
+        return spec, unquote(parts[-1])
+    m = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9_.-]{1,100})(?:@([a-z0-9]+(?:-[a-z0-9]+)*))?", spec)
+    if not m or m.group(2) in (".", "..") or ".." in m.group(2):
+        raise SmsyncError("expected OWNER/REPO[@SKILL], a skills.sh URL or a GitHub directory URL")
+    owner, repo, skill = m.group(1), m.group(2), m.group(3) or m.group(2)
+    return f"https://skills.sh/{owner}/{repo}/{skill}", skill
+
+
+def cmd_skill_add(a) -> int:
+    """Import a skill through the hub (pinned fetch + validation) and publish it to one group."""
+    cfg = load_user_config()
+    hub = _hub(cfg)
+    url, expected = _skill_import_url(a.spec)
+    if not valid_name(expected):
+        raise SmsyncError(f"invalid skill name {expected!r}")
+    gv = cfg.global_view()
+    group_name = a.group or (gv.groups[0] if gv else None)
+    if not group_name:
+        raise SmsyncError("no --group given and no [global] groups configured")
+    group = _groups_by_name(hub).get(group_name)
+    if group is None:
+        raise SmsyncError(f"group {group_name!r} does not exist (create it with `smsync group create {group_name}`)")
+    if any(s.get("name") == expected for s in hub.list_skills()):
+        raise SmsyncError(
+            f"skill {expected!r} already exists on the hub; use `smsync skill groups` to change its groups"
+        )
+    if (cfg.store_dir / expected).exists():
+        raise SmsyncError(f"skill {expected!r} already exists in the store; edit or remove it first")
+    sk = hub.import_skill(url)
+    try:
+        name = str(sk.get("name") or "")
+        if not valid_name(name):
+            raise SmsyncError(f"imported skill has an invalid name {name!r}")
+        if name != expected:
+            raise SmsyncError(f"imported skill is named {name!r}, expected {expected!r}")
+        binary = []
+        for f in sk.get("files") or []:
+            try:
+                hub.get_file(sk["id"], f["path"])
+            except BinaryFile:
+                binary.append(f["path"])
+        if binary and not a.allow_binary:
+            raise SmsyncError(
+                "skill contains binary files the hub API cannot serve to other machines: "
+                f"{', '.join(binary)} (pass --allow-binary to publish anyway)"
+            )
+        sk = hub.set_publication(sk, groupIds=[group["id"]], enabled=True)
+    except BaseException:
+        try:
+            hub.delete_skill(sk["id"])
+        except Exception:
+            pass
+        raise
+    n = len(sk.get("files") or [])
+    log(f"published {name} ({n} files) to group {group['name']}")
+    if binary:
+        log(f"note: binary files will be missing on other machines (hub cannot serve them): {', '.join(binary)}")
+    views = [v for v in _views(cfg) if group["name"] in v.groups]
+    if not views:
+        log(f"no local view shows group {group['name']}; add it to a project or [global] groups to get the skill here")
+    else:
+        log("views follow on the next sync (or run `smsync sync`)")
+    return 0
+
+
 def cmd_service(a) -> int:
     if a.action == "install":
         log(service.install(a.dry_run))
@@ -740,8 +921,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_group_list)
     p = gp.add_parser("create")
     p.add_argument("name")
-    p.add_argument("--delivery", default="both", choices=["both", "tools", "native", "off"])
+    p.add_argument("--delivery", default="off", choices=["both", "tools", "native", "off"])
     p.set_defaults(fn=cmd_group_create)
+    p = gp.add_parser("bind", help="add an MCP server to a group or change its tool whitelist")
+    p.add_argument("group")
+    p.add_argument("server")
+    p.add_argument("--tools", help="comma-separated allowed tool names, or 'all' (default when first bound)")
+    p.set_defaults(fn=cmd_group_bind)
+    p = gp.add_parser("unbind", help="remove an MCP server from a group")
+    p.add_argument("group")
+    p.add_argument("server")
+    p.set_defaults(fn=cmd_group_unbind)
 
     kp = sub.add_parser("key", help="group-scoped MCP key for AI clients").add_subparsers(dest="sub", required=True)
     p = kp.add_parser("ensure", help="create/update this machine's MCP key for all configured groups")
@@ -763,9 +953,18 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--yes", "-y", action="store_true", help="do not ask before changing files")
     p.set_defaults(fn=cmd_clients_write)
 
-    sp = sub.add_parser("skill", help="skills: install the smsync skill, list, change groups").add_subparsers(
+    sp = sub.add_parser("skill", help="skills: add, install, list, change groups").add_subparsers(
         dest="sub", required=True
     )
+    p = sp.add_parser("add", help="import a skill from GitHub/skills.sh and publish it to a group")
+    p.add_argument("spec", help="OWNER/REPO[@SKILL], a skills.sh URL or a GitHub directory URL")
+    p.add_argument("--group", help="target group (default: the primary group of [global])")
+    p.add_argument(
+        "--allow-binary",
+        action="store_true",
+        help="publish even if the skill contains binary files (the hub cannot serve them to other machines)",
+    )
+    p.set_defaults(fn=cmd_skill_add)
     p = sp.add_parser("install", help="copy the smsync skill into your skills dir")
     p.add_argument("--dir", help="skills dir (default: [global] dir or ~/.agents/skills)")
     p.set_defaults(fn=cmd_skill_install)

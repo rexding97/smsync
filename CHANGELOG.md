@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.0 - 2026-12-17
+
+- `group bind <group> <server> [--tools a,b|all]` / `group unbind <group> <server>`: add an MCP
+  server to a group, change its tool whitelist, or remove it from the CLI (no web UI needed).
+  Server names are checked against the hub; tool names are checked when the hub reports them.
+  `group list` shows each server with its tool count.
+- `skill add OWNER/REPO[@SKILL] [--group G]` (or a skills.sh / GitHub directory URL): import a
+  skill through MCPHub's remote import (pinned commit, frontmatter validated by the hub), verify
+  the name and that all files are text, and publish it to one group. Binary files are refused
+  unless `--allow-binary` (the hub API cannot serve them to other machines); a failed import or
+  check is rolled back by deleting the just-imported skill.
+- Groups created by smsync (`group create`, `project init`) now default to
+  `skillsDelivery = "off"`: skills travel as files, so MCPHub does not serve them a second time
+  over MCP. Pass `--delivery both` if you want MCP-level skill delivery.
+
 ## 0.4.1 - 2026-12-15
 
 - `clients write` no longer asks for confirmation when Claude Code already has the entry (the

@@ -1,4 +1,4 @@
-# smsync
+# SMsync
 
 **S**kill & **M**CP **sync** — keep your AI agent skills and MCP client configs in sync across
 machines and projects, using a self-hosted [MCPHub](https://github.com/samanhappy/mcphub) as
@@ -159,7 +159,7 @@ and set smsync up for me."*
 ```bash
 smsync init --hub https://mcphub.example.com   # ~/.config/smsync/config.toml
 smsync login                                   # creates a per-machine hub key; password is not stored
-smsync group create common                     # if it does not exist yet
+smsync group create common                     # if it does not exist yet (skillsDelivery=off)
 smsync sync --dry-run                          # see what would happen
 smsync sync
 smsync service install                         # keep syncing in the background
@@ -195,6 +195,28 @@ Codex reads a project's `.codex/config.toml` only once the project is trusted (C
 first run in it).
 
 Teammates / other machines: clone, then `smsync project add && smsync key ensure`.
+
+Give a project MCP servers and tool whitelists from the CLI (or the MCPHub web UI):
+
+```bash
+smsync group list                              # groups with servers, tool counts and skillsDelivery
+smsync group bind my-project siyuan            # bind a server (tools=all)
+smsync group bind my-project siyuan --tools search,document,block
+smsync group unbind my-project siyuan
+```
+
+Groups created by smsync start with `skillsDelivery = "off"` (skills sync as files). Groups are
+shared: binding a server or narrowing its tools affects every view, machine and agent that uses
+that group.
+
+Import a skill from GitHub or skills.sh and publish it to a group:
+
+```bash
+smsync skill add owner/repo@skill --group common   # or a skills.sh / GitHub directory URL
+```
+
+The hub fetches the repo at a pinned commit and validates `SKILL.md`; smsync also checks the
+skill name and that every file is text (binary files are refused unless `--allow-binary`).
 
 ## How it works
 
@@ -305,11 +327,11 @@ Credentials live in `~/.config/smsync/credentials.json` (mode 600). Environment 
 | `sync [--dry-run] [--project] [--global-only] [--max-delete N] [--force-upload NAME]` | one sync cycle |
 | `daemon`, `service install/uninstall/status` | background sync |
 | `project init/add/remove/list` | per-project sync |
-| `group list/create` | MCPHub groups |
+| `group list/create/bind/unbind` | MCPHub groups, their servers and tool whitelists |
 | `key ensure`, `env` | group-scoped MCP key for AI clients (kept in scope automatically) |
 | `agents [--detect]` | supported agents, their skill dirs and MCP files; which are installed here |
 | `clients write [--project] [--user] [--clients ...] [--dry-run] [--yes]` | write MCP client configs (asks first) |
-| `skill list`, `skill groups NAME --add G --remove G` | inspect / change group membership |
+| `skill add OWNER/REPO[@SKILL] [--group G]`, `skill list`, `skill groups NAME --add G --remove G` | import a skill from GitHub/skills.sh; inspect / change group membership |
 | `skill install` | install the bundled smsync skill |
 | `history [NAME] [-p] [-n N]`, `restore NAME REV` | version history of the store, roll a skill back |
 | `status`, `doctor` | inspect and diagnose |
