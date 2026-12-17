@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.0 - 2026-12-18
+
+One MCP gateway for every agent.
+
+- The service serves each group's MCP servers at `http://127.0.0.1:27027/mcp/<group>` (the same
+  path as on MCPHub; `[mcp] gateway`, `port`). Tools are named `<server>-<tool>` like MCPHub does.
+  stdio servers start on first use, are shared by all agents, restart when they die and stop when
+  idle; streamable HTTP servers (JSON or SSE answers) work as well. A group's tool whitelist is
+  honoured. Listens on 127.0.0.1 only, refuses foreign `Host`/`Origin` headers (DNS rebinding);
+  no key needed by default (`local_token = true` to require one). `${VAR}` works in server configs.
+- `smsync mcp list / add / remove / tools / serve`: manage the servers in `~/.config/smsync/mcp.json`
+  (MCPHub's format, mode 600, backed up before every change); `mcp serve GROUP` is the same
+  gateway over stdio.
+- `smsync import mcp`: collect the MCP servers configured in the agents (JSON/TOML configs and
+  Claude Code's user scope), dedupe, add them to a group and replace them in the agents with the
+  one gateway entry (`--keep` leaves them; `--prefer AGENT` when settings differ).
+- `clients write` points agents at the gateway when it is on, without any key in the entry.
+
 ## 0.6.0 - 2026-12-18
 
 Local mode: SMsync works without an MCPHub.

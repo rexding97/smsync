@@ -35,8 +35,19 @@ def _mcp(client: str) -> agents.Mcp:
     return a.mcp
 
 
-def entry_for(client: str, url: str, env_var: str, name: str = "smsync") -> dict:
-    return _mcp(client).entry(name, url, env_var)
+NOAUTH = "SMSYNC_NOAUTH_PLACEHOLDER"
+
+
+def make_entry(m: agents.Mcp, name: str, url: str, env_var: str | None) -> dict:
+    """An agent's entry for `url`. env_var None = no key at all (the local gateway without a token):
+    every field that would carry the key (headers, bearer env var, auth table, ...) is left out."""
+    if env_var:
+        return m.entry(name, url, env_var)
+    return {k: x for k, x in m.entry(name, url, NOAUTH).items() if NOAUTH not in str(x)}
+
+
+def entry_for(client: str, url: str, env_var: str | None, name: str = "smsync") -> dict:
+    return make_entry(_mcp(client), name, url, env_var)
 
 
 def project_paths(root: Path) -> dict[str, Path]:
@@ -276,10 +287,10 @@ def server_entries(name: str, groups: list[str]) -> list[tuple[str, str]]:
     return [(name if i == 0 else f"{name}-{g}", g) for i, g in enumerate(groups)]
 
 
-def _write(client: str, path: Path, name: str, hub_url: str, groups: list[str], env_var: str, dry: bool) -> str:
+def _write(client: str, path: Path, name: str, hub_url: str, groups: list[str], env_var: str | None, dry: bool) -> str:
     """All of one client's entries into one file; returns the combined status."""
     m = _mcp(client)
-    entries = {n: m.entry(n, group_url(hub_url, g), env_var) for n, g in server_entries(name, groups)}
+    entries = {n: make_entry(m, n, group_url(hub_url, g), env_var) for n, g in server_entries(name, groups)}
     if m.fmt not in ("json", "toml"):
         text = path.read_text(encoding="utf-8") if path.exists() else ""
         urls = [e.get("url") or e.get("uri") for e in entries.values()]
@@ -311,7 +322,7 @@ def write_user(
         m = _mcp(client)
         if m.user_cli:
             for entry_name, g in server_entries(name, groups):
-                entry = m.entry(entry_name, group_url(hub_url, g), env_var)
+                entry = make_entry(m, entry_name, group_url(hub_url, g), env_var)
                 out.append((client, f"claude mcp {entry_name} (user scope)", _claude_user(entry_name, entry, dry)))
         elif m.user:
             path = m.user()

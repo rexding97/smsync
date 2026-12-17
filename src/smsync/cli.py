@@ -14,7 +14,7 @@ from importlib import resources
 from pathlib import Path
 from urllib.parse import unquote
 
-from . import __version__, agents, clients, importer, service, tomledit
+from . import __version__, agents, clients, importer, mcpimport, service, tomledit
 from . import sources as srcmod
 from .config import (
     PROJECT_FILE,
@@ -36,6 +36,7 @@ from .hub import BinaryFile, Credentials, Hub, HubError
 from .keys import sync_mcp_key_scope, wanted_groups
 from .localfs import SkillDir, valid_name
 from .localhub import LocalHub
+from .mcpconfig import McpConfig, group_server_names, server_kind
 from .sync import Syncer
 from .util import SmsyncError, atomic_write, config_dir, data_dir, log, read_json, set_verbose, warn
 
@@ -208,8 +209,63 @@ def cmd_sync(a) -> int:
     return 0
 
 
+def _gateway_hub(cfg) -> tuple[str, str] | None:
+    """Hybrid mode: (hub URL, MCP key) when a hub is configured; the gateway adds its groups."""
+    if cfg.local:
+        return None
+    tok = load_credentials_file().get("mcp_token")
+    if not tok:
+        warn("gateway: no MCP key for the hub yet (smsync key ensure); serving this machine's servers only")
+        return None
+    return cfg.hub_url, tok
+
+
+def _gateway_token(cfg) -> str | None:
+    if not cfg.local_token:
+        return None
+    tok = load_credentials_file().get("local_token")
+    if not tok:
+        warn("gateway: local_token = true but no key yet (smsync key ensure); refusing all requests")
+        return "smsync-no-key-yet-" + os.urandom(8).hex()
+    return tok
+
+
+class _GatewayRunner:
+    """Keeps the daemon's HTTP gateway in line with the config (started, re-keyed, moved, stopped)."""
+
+    def __init__(self):
+        self.http = None
+        self.port = None
+
+    def apply(self, cfg) -> None:
+        from .gateway import Gateway, HttpGateway
+
+        if not cfg.gateway:
+            if self.http:
+                self.http.stop()
+                self.http = None
+                log("[gateway] stopped (gateway = false)")
+            return
+        if self.http and self.port != cfg.gateway_port:
+            self.http.stop()
+            self.http = None
+        if self.http is None:
+            try:
+                self.http = HttpGateway(Gateway(hub=_gateway_hub(cfg)), cfg.gateway_port, _gateway_token(cfg))
+            except SmsyncError as e:
+                warn(str(e))
+                return
+            self.port = cfg.gateway_port
+            self.http.start()
+        else:
+            self.http.gateway.set_hub(_gateway_hub(cfg))
+            self.http.set_token(_gateway_token(cfg))
+            self.http.gateway.reload()
+
+
 def cmd_daemon(a) -> int:
     lock = _lock()
+    gw = _GatewayRunner()
     syncer: Syncer | None = None
     stamp = None
     key_memo: dict = {}
@@ -221,6 +277,7 @@ def cmd_daemon(a) -> int:
         try:
             files = [user_config_path()] + [p / PROJECT_FILE for p in registered_projects()]
             files.append(data_dir() / "projects.json")
+            files.append(config_dir() / "credentials.json")
             new_stamp = tuple((str(f), f.stat().st_mtime if f.exists() else 0) for f in files)
             found = tuple(agents.detected()) if cfg.agents_auto else ()
             new_stamp += (found,)
@@ -232,6 +289,7 @@ def cmd_daemon(a) -> int:
                             "add its MCP entry with `smsync clients write --user`"
                         )
                 cfg = load_user_config()
+                gw.apply(cfg)
                 fresh = _syncer(cfg, _backend(cfg))
                 if syncer:
                     fresh.adopt_runtime(syncer)
@@ -585,10 +643,21 @@ def _confirm(question: str) -> bool:
         return False
 
 
+def _client_target(cfg) -> tuple[str, str | None]:
+    """(base URL, env var with the key or None) that agents' MCP entries point at."""
+    if cfg.gateway:
+        return cfg.gateway_url, (cfg.mcp_env_var if cfg.local_token else None)
+    if cfg.local:
+        raise SmsyncError("local mode with `gateway = false`: there is no MCP endpoint to point agents at")
+    return cfg.hub_url, cfg.mcp_env_var
+
+
 def cmd_clients_write(a) -> int:
     cfg = load_user_config()
-    if not load_credentials_file().get("mcp_token"):
-        warn(f"no MCP key yet; configs will reference ${cfg.mcp_env_var}, create it with `smsync key ensure`")
+    base, env_var = _client_target(cfg)
+    creds = load_credentials_file()
+    if env_var and not creds.get("local_token" if cfg.gateway else "mcp_token"):
+        warn(f"no key yet; configs will reference ${env_var}, create it with `smsync key ensure`")
     chosen = _chosen_clients(a)
     if a.user:
         gv = cfg.global_view()
@@ -599,7 +668,7 @@ def cmd_clients_write(a) -> int:
         ]
 
         def run(only: list[str], dry: bool) -> list[tuple[str, str, str]]:
-            return clients.write_user(only, cfg.hub_url, gv.groups, cfg.mcp_env_var, cfg.mcp_server_name, dry)
+            return clients.write_user(only, base, gv.active_groups, env_var, cfg.mcp_server_name, dry)
 
     else:
         root = _resolve_project(a.project)
@@ -613,7 +682,8 @@ def cmd_clients_write(a) -> int:
 
         def run(only: list[str], dry: bool) -> list[tuple[str, str, str]]:
             res = clients.write_project(
-                root, {c: True for c in only}, cfg.hub_url, pc.groups, cfg.mcp_env_var, cfg.mcp_server_name, dry
+                root, {c: True for c in only}, base, [g for g in pc.groups if g not in pc.disabled_groups], env_var,
+                cfg.mcp_server_name, dry,
             )
             return [(c, str(p), st) for c, p, st in res]
 
@@ -631,7 +701,10 @@ def cmd_clients_write(a) -> int:
         note = agents.AGENTS[client].mcp.note
         if note and st not in _NO_CHANGE:
             log(f"{'':9} {'':10} note: {note}")
-    log(f"clients read the key from ${cfg.mcp_env_var}; make sure it is exported (smsync env)")
+    if env_var:
+        log(f"clients read the key from ${env_var}; make sure it is exported (smsync env)")
+    else:
+        log(f"clients connect to the local gateway {base}/mcp/<group> (no key needed; the service must run)")
     return 0
 
 
@@ -1061,6 +1134,178 @@ def _sync_now(cfg) -> None:
         del lock
 
 
+# ------------------------------------------------------------------ MCP servers
+def _default_group(cfg, given: str | None) -> str:
+    gv = cfg.global_view()
+    g = given or (gv.groups[0] if gv else None)
+    if not g:
+        raise SmsyncError("no --group given and no [global] groups configured")
+    return g
+
+
+def _mcp_group(cfg, mc: McpConfig, name: str) -> None:
+    """Make sure `name` can hold this machine's servers (local: must exist; hub: mirrored locally)."""
+    if mc.group(name) is not None:
+        return
+    if cfg.local:
+        raise SmsyncError(f"group {name!r} does not exist (smsync group create {name})")
+    if name not in _groups_by_name(_hub(cfg)):
+        raise SmsyncError(f"group {name!r} does not exist on the hub (smsync group create {name})")
+    mc.ensure_group(name)
+
+
+def _kv(items: list[str] | None, sep: str, what: str) -> dict[str, str]:
+    out = {}
+    for it in items or []:
+        if sep not in it:
+            raise SmsyncError(f"--{what} expects KEY{sep}VALUE, got {it!r}")
+        k, v = it.split(sep, 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def cmd_mcp_list(a) -> int:
+    cfg = load_user_config()
+    mc = McpConfig()
+    local_only = set(mc.local_only())
+    if not mc.servers:
+        print(f"no MCP servers in {mc.path} (smsync mcp add, smsync import mcp)")
+    for n, c in sorted(mc.servers.items()):
+        groups = [g["name"] for g in mc.groups if n in group_server_names(g)]
+        what = c.get("command", "") + " " + " ".join(c.get("args") or []) if c.get("command") else c.get("url", "")
+        flags = ("" if c.get("enabled", True) is not False else " [disabled]") + (" [this machine only]" if n in local_only and not cfg.local else "")
+        print(f"{n}\t{server_kind(c)}\tgroups={','.join(groups) or '-'}\t{what.strip()[:70]}{flags}")
+    if cfg.gateway:
+        print(f"\ngateway: {cfg.gateway_url}/mcp/<group>" + ("" if cfg.local else "  (+ the hub's groups)"))
+    return 0
+
+
+def cmd_mcp_add(a) -> int:
+    cfg = load_user_config()
+    mc = McpConfig()
+    cmd = list(a.command or [])
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if bool(cmd) == bool(a.url):
+        raise SmsyncError("give either a command (smsync mcp add NAME -- npx -y pkg) or --url URL")
+    if cmd:
+        server: dict = {"command": cmd[0], "args": cmd[1:]}
+        env = _kv(a.env, "=", "env")
+        if env:
+            server["env"] = env
+    else:
+        server = {"type": "streamable-http", "url": a.url}
+        headers = _kv(a.header, ":", "header")
+        if headers:
+            server["headers"] = headers
+    group = _default_group(cfg, a.group)
+    _mcp_group(cfg, mc, group)
+    st = mc.add_server(a.name, server, replace=a.replace)
+    mc.bind(group, a.name)
+    if not cfg.local:
+        mc.set_local_only(a.name, True)
+    mc.save()
+    log(f"{a.name}: {st}, in group {group} ({mc.path})")
+    if not cfg.gateway:
+        log("note: the gateway is off (`gateway = false` under [mcp]); agents reach this server only through it")
+    else:
+        log(f"agents connected to {cfg.gateway_url}/mcp/{group} see its tools as {a.name}-<tool>")
+    return 0
+
+
+def cmd_mcp_remove(a) -> int:
+    mc = McpConfig()
+    mc.remove_server(a.name)
+    mc.save()
+    log(f"removed {a.name} from {mc.path}")
+    return 0
+
+
+def _gateway_for_cli(cfg):
+    from .gateway import Gateway
+
+    return Gateway(hub=_gateway_hub(cfg) if not cfg.local else None)
+
+
+def cmd_mcp_tools(a) -> int:
+    """Start a group's servers and list their tools: a quick end-to-end check."""
+    cfg = load_user_config()
+    gw = _gateway_for_cli(cfg)
+    try:
+        groups = [a.group] if a.group else (gw.group_names() or [_default_group(cfg, None)])
+        for g in groups:
+            if not gw.has_group(g):
+                raise SmsyncError(f"no group {g!r} (groups: {', '.join(gw.group_names()) or '-'})")
+            tools, failed = gw.list_tools(g)
+            print(f"{g}: {len(tools)} tool(s)")
+            for t in tools:
+                print(f"  {t['name']}")
+            for f in failed:
+                print(f"  ! {f}")
+    finally:
+        gw.close()
+    return 0
+
+
+def cmd_mcp_serve(a) -> int:
+    """stdio MCP server for one group (for agents launched without the service)."""
+    from .gateway import serve_stdio
+
+    real_out = sys.stdout.buffer
+    sys.stdout = sys.stderr  # logs must never reach the protocol stream
+    cfg = load_user_config()
+    gw = _gateway_for_cli(cfg)
+    if not gw.has_group(a.group):
+        raise SmsyncError(f"no group {a.group!r} (groups: {', '.join(gw.group_names()) or '-'})")
+    serve_stdio(gw, a.group, sys.stdin.buffer, real_out)
+    return 0
+
+
+def cmd_import_mcp(a) -> int:
+    cfg = load_user_config()
+    mc = McpConfig()
+    group = _default_group(cfg, a.group)
+    _mcp_group(cfg, mc, group)
+    ours = {cfg.mcp_server_name} | {f"{cfg.mcp_server_name}-{g}" for g in (cfg.global_view().groups if cfg.global_view() else [])}
+    urls = [cfg.gateway_url] + ([cfg.hub_url.rstrip("/") + "/mcp/"] if cfg.hub_url else [])
+    only = _chosen_clients(a)
+    found, notes = mcpimport.scan(ours, urls, only)
+    for n in notes:
+        log(f"note: {n}")
+    if not found:
+        log("no MCP servers to import in the agents' user configs")
+        return 0
+    items = mcpimport.plan(found, mc, a.prefer)
+    print("\n".join(mcpimport.describe(items)))
+    todo = [it for it in items.values() if it.status in ("add", "same")]
+    if a.dry_run or not todo:
+        log("dry run: nothing changed" if a.dry_run else "nothing to import")
+        return 0
+    keep = a.keep or not cfg.gateway
+    if not cfg.gateway and not a.keep:
+        warn("the gateway is off (`gateway = false`): the servers are imported, but left in the agents too")
+    if not a.yes:
+        if not sys.stdin.isatty():
+            log("not a terminal: pass --yes to import (or --dry-run to only look)")
+            return 1
+        what = "" if keep else " and replace them in the agents by the gateway entry"
+        if not _confirm(f"import {len(todo)} server(s) into group {group}{what}?"):
+            return 1
+    remove = mcpimport.apply(items, mc, group, local_only=not cfg.local)
+    log(f"imported {len(todo)} server(s) into {mc.path} (group {group})")
+    if keep:
+        return 0
+    mcpimport.remove_from_agents(remove)
+    touched = sorted({f.agent for f in remove if f.removable})
+    if touched:
+        base, env_var = _client_target(cfg)
+        gv = cfg.global_view()
+        for client, where, st in clients.write_user(touched, base, gv.active_groups, env_var, cfg.mcp_server_name):
+            log(f"{client:9} {st:10} {where}")
+    log(f"agents now reach these servers through {cfg.gateway_url}/mcp/{group} (the service must run)")
+    return 0
+
+
 def cmd_service(a) -> int:
     if a.action == "install":
         log(service.install(a.dry_run))
@@ -1314,6 +1559,38 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--yes", "-y", action="store_true")
     p.set_defaults(fn=cmd_import_skills)
+
+    p = ip.add_parser("mcp", help="move MCP servers from the agents' configs into SMsync's gateway")
+    p.add_argument("--group", help="group for the servers (default: the first group of [global])")
+    p.add_argument("--clients", help="only these agents (comma list)")
+    p.add_argument("--prefer", metavar="AGENT", help="take this agent's settings when they differ")
+    p.add_argument("--keep", action="store_true", help="leave the entries in the agents too")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--yes", "-y", action="store_true")
+    p.set_defaults(fn=cmd_import_mcp)
+
+    mp = sub.add_parser("mcp", help="MCP servers behind the local gateway: list, add, remove, tools, serve")
+    mp = mp.add_subparsers(dest="sub", required=True)
+    p = mp.add_parser("list", help="servers and the groups they are in")
+    p.set_defaults(fn=cmd_mcp_list)
+    p = mp.add_parser("add", help="add a server: NAME -- COMMAND ARGS (stdio) or NAME --url URL (HTTP)")
+    p.add_argument("name")
+    p.add_argument("--url", help="streamable HTTP endpoint")
+    p.add_argument("--header", action="append", metavar="NAME:VALUE", help="HTTP header (repeatable)")
+    p.add_argument("--env", action="append", metavar="KEY=VALUE", help="environment variable (repeatable)")
+    p.add_argument("--group", help="group (default: the first group of [global])")
+    p.add_argument("--replace", action="store_true", help="replace a server with the same name")
+    p.add_argument("command", nargs=argparse.REMAINDER, help="-- COMMAND ARGS for a stdio server")
+    p.set_defaults(fn=cmd_mcp_add)
+    p = mp.add_parser("remove", help="remove a server")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_mcp_remove)
+    p = mp.add_parser("tools", help="start a group's servers and list their tools")
+    p.add_argument("group", nargs="?")
+    p.set_defaults(fn=cmd_mcp_tools)
+    p = mp.add_parser("serve", help="serve one group over stdio (for agents without the service)")
+    p.add_argument("group")
+    p.set_defaults(fn=cmd_mcp_serve)
 
     p = sub.add_parser("history", help="version history of the skills in the store")
     p.add_argument("skill", nargs="?", help="only this skill")

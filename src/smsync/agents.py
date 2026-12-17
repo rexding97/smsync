@@ -417,8 +417,12 @@ AGENTS: dict[str, Agent] = {
                         f"        serverName: {n}\n"
                         "        transport: streamable-http\n"
                         f"        url: {e['url']}\n"
-                        "        headers:\n"
-                        f"          Authorization: !!js '`Bearer ${{process.env.{e['var']}}}`'\n"
+                        + (
+                            "        headers:\n"
+                            f"          Authorization: !!js '`Bearer ${{process.env.{e['var']}}}`'\n"
+                            if e.get("var")
+                            else ""
+                        )
                         for n, e in entries.items()
                     )
                 ),
