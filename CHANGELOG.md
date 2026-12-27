@@ -1,6 +1,29 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 - 2026-12-28
+
+### Upgrade notes
+
+Check scripts that assume a warning always means success. Sync now returns 2 for
+operation failures and 3 for blocked actions. Imports and skill updates also report
+unresolved conflicts. The gateway health endpoint now returns aggregate counters.
+After updating, restart the daemon to load the new writer locks and gateway code.
+
+### Backend migrations and gateway
+
+- Keep previews read-only and defer machine key creation until connection is confirmed.
+  Persist skipped conflicts, verify publication and server bindings, and support
+  `hub disconnect --dry-run`. Expose interrupted migrations through `status --json`.
+- Serialize writers across CLI commands and individual daemon cycles. Recheck imports,
+  preserve original directories and back up source updates even with Git history disabled.
+  Install target gateway entries before removing original MCP entries.
+- Share in-flight tool discovery, limit its wait, reject ambiguous names and protect
+  running stdio calls from idle cleanup. Stop the reaper with its HTTP server and report
+  aggregate gateway counters at `/healthz`.
+- Separate command families, gateway transports, upstreams and verified file transfers.
+  Add a shared local and simulated Hub contract test and recovery guides in both languages.
+
+### Sync and recovery
 
 - Record file digests before downloads, view imports and copy updates. Recover interrupted
   transfers without uploading a mixture of old and new files. Pause on unexpected edits.
@@ -15,15 +38,13 @@
 
 - Support MCPHub v1.4.2 content versions on upload. Persist a pause after a concurrent edit
   (HTTP 409 SKILL_VERSION_CONFLICT). Reject malformed catalogs before reconciling deletions.
-- Add read-only `history NAME --hub [-n N]` and handle oversized file previews without creating
+- Handle oversized file previews without creating
   a broken store directory when SKILL.md cannot be downloaded.
 
 - Preview new imports, group removals, last-group deletion and affected project copies. Combine
   membership requests per skill and apply view filters to previously synced skills.
 - Verify downloaded bytes before applying them. Require a complete, verified backup before
   permanent Hub deletion. Preserve managed views when a store operation fails.
-- `sync` now returns 2 for per-skill failures and 3 for blocked operations. Check automation
-  that previously relied on zero after a warning.
 - Batch JSON and TOML group edits into one write and one backup per changed existing client file.
 - Avoid repeated store directory enumeration for each skill during planning.
 

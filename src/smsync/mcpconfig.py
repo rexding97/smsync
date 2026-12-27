@@ -22,13 +22,12 @@ is preceded by a backup in ``<data>/backups/<stamp>-mcp-json/``.
 from __future__ import annotations
 
 import json
-import shutil
-import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from .util import SmsyncError, check_private, config_dir, data_dir, write_json
+from . import transfer
+from .util import SmsyncError, check_private, config_dir, write_json
 
 SERVER_NAME_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
 
@@ -38,8 +37,7 @@ def mcp_path() -> Path:
 
 
 def valid_server_name(name: str) -> bool:
-    # the gateway names tools "<server>-<tool>" (as MCPHub does) and routes by the longest server
-    # name that prefixes a tool name, so "-" is fine in server names (MCPHub allows it too)
+    # Names may contain dashes. The gateway checks the complete exposed tool name for collisions.
     return bool(name) and len(name) <= 64 and set(name) <= SERVER_NAME_CHARS and name[0] not in "._-"
 
 
@@ -87,10 +85,7 @@ class McpConfig:
 
     def save(self) -> None:
         if self.path.exists():
-            d = data_dir() / "backups" / f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns() % 1_000_000:06d}-mcp-json"
-            d.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(self.path, d / "mcp.json")
-            (d / "mcp.json").chmod(0o600)
+            transfer.backup(transfer.backup_dir("mcp-json"), {"mcp.json": self.path.read_bytes()})
         write_json(self.path, self.doc, mode=0o600)
 
     def mtime(self) -> float:

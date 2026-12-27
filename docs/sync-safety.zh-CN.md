@@ -19,6 +19,28 @@
 
 在项目 `smsync.toml` 的顶层加入 `exclude = ["skill-name"]`。已有过滤列表时追加名称。个人视图则编辑用户配置中的 `[global]`。保留原文件，预演确认没有意外的 `DELETE HUB` 后再同步。修改过的项目副本可能保留在原地，请先检查本地差异。
 
+## 后端迁移中断
+
+先用 `smsync status --json` 离线检查 `mode` 和 `migration`。迁移期间，其他写命令和后台同步周期会暂停。保留配置、Store、备份和 `state/migration.json`。解决报错后，使用原来的 Hub 地址、共享选项和冲突偏好重跑同一方向的命令。重试会读取现状并重新规划。已经上传的文件和创建的分组会保留。
+
+| 最近进度 | 检查和恢复 |
+| --- | --- |
+| `started`、`groups`、`skills`、`servers` | 核对 Hub 权限、分组、发布状态和服务绑定。用 `smsync hub connect URL --dry-run` 预演。预演可登录读取清单，确认执行后才创建机器密钥 |
+| `writing`、`files` | 确认磁盘可写，另存中断后的手工修改。用 `smsync hub disconnect --dry-run` 检查分组、服务配置和缺失文件。内容无法补齐时先找回对应版本 |
+| `verified` | 检查当前模式。重跑原命令可完成配置切换，或在切换已经成功时清理记录 |
+| `null` | 当前没有迁移记录。模式已切换时，按报错分别处理 `smsync key ensure`、`smsync sync` 或在 Hub 上核对撤销失败的密钥 |
+
+预演无误后去掉 `--dry-run`。断开连接时，`--revoke` 会在成功切换到本地模式后撤销本机 Hub 密钥。切换前会复查分组、文件摘要和服务配置。与其他机器并发修改时，远端操作仍可能部分成功。
+
+连接时选择跳过的技能会出现在 `recovery.paused`，重启后仍会暂停。先备份并对比两侧内容，确认原技能 ID 在订阅分组可见，再用 `smsync sync --dry-run --resume NAME` 检查方向。首次同步可能用 Hub 版本替换本地文件。确认后去掉 `--dry-run`。同名技能换了 ID 时，先核对原技能及所属分组。
+
+## 写入锁、备份和网关
+
+- `cli.py` 分发命令，`cli_runtime.py` 负责后台周期，`coordination.py` 管理互斥和迁移记录。后台进程长期持有 `daemon.lock`，只在每轮操作期间占用共享写锁。遇到 `another smsync writer` 时等本轮结束后重试，保留锁文件。
+- `transfer.py` 校验下载和备份。默认备份位置为 `~/.local/share/smsync/backups/`。按时间和 `-connect`、`-disconnect`、`-import`、`-update` 等后缀找回文件。原目录归档保留排除文件。配置备份可能含密钥，请在同步目录外私下核对。
+- `gateway_transport.py` 处理 HTTP 和 stdio 入口，`gateway.py` 按组筛选工具并匹配完整名称，`upstreams.py` 管理进程和 HTTP 会话。工具发现最多并行 8 个任务，等待 10 秒后先返回已完成的结果。远端请求仍可能继续。重名工具会被隐藏并拒绝调用，可改服务名或收窄允许的工具列表。
+- 用 `curl http://127.0.0.1:27027/healthz` 查看当前网关实例的调用数 `calls`、活跃数 `active`、调用错误数 `errors`、发现错误数 `discovery_errors` 和上游数 `upstreams`。端口可在配置中修改。进一步用 `smsync mcp tools GROUP` 和数据目录下的 `logs/mcp-SERVER.log` 排查。
+
 ## 同步写到一半时中断
 
 进程退出、磁盘写入失败后，先处理磁盘空间或权限问题。保留现有文件和状态目录。以下命令只读取信息。
@@ -36,7 +58,7 @@ smsync sync --dry-run
 | `recovery.downloads` | Hub → Store | 原 skill ID 仍可见时重新下载。缺失或同名替换时暂停 |
 | `recovery.imports` | 原视图 → Store | 名称对应原视图的 `key`。恢复原项目和配置，用包含该视图的范围重试 |
 | `views[].copies` | Store → 对应视图 | 恢复项目目录和订阅后，重新写入副本 |
-| `recovery.paused` | 并发编辑待处理 | 核对两边的内容，参见下方并发冲突处理 |
+| `recovery.paused` | 并发编辑或连接时跳过的冲突 | 核对两边的内容，参见下方并发冲突处理 |
 
 例如，`views[].copies` 中出现 `alpha` 表示项目副本尚未写完。该副本不会被当作新编辑上传。先把中断后手工修改的文件另存到同步目录外，再运行 `smsync sync --dry-run --resume alpha`。确认来源和影响范围后，才运行 `smsync sync --resume alpha`。如果检测到额外编辑，实际恢复会先备份目标，再按表中方向重新复制。需要保留的编辑可在恢复后从另存副本合并回来。`--resume` 不会把整轮同步限制在一个 skill 内。
 

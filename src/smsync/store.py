@@ -30,10 +30,10 @@ overridden with --force-upload.
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import transfer
 from .hub import BinaryFile, Hub, VersionConflict, file_digests
 from .localfs import SkillDir, interrupted_edit, safe_rel, valid_name
 from .util import digest_map, log, read_json, sha256_bytes, warn, write_json
@@ -113,6 +113,7 @@ class Store:
         self.backup_root = state_root / "backups"
         self.state = read_json(self.state_path, None) or {"skills": {}}
         self.state.setdefault("skills", {})
+        self.skipped = self.state.setdefault("skipped", {}) if getattr(hub, "kind", None) != "local" else {}
         self.imports: dict[str, dict] = self.state.setdefault("imports", {})
         self.downloads: dict[str, dict] = self.state.setdefault("downloads", {})
         self.pending: dict[str, str] = {}  # upload debounce: name -> digest seen last cycle
@@ -153,34 +154,12 @@ class Store:
     def backup(self, reason: str, name: str, files: dict[str, bytes], where: str = "store") -> None:
         if self.dry or not files:
             return
-        stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns()}"
-        d = self.backup_root / f"{stamp}-{reason}" / where / name
-        for rel, data in files.items():
-            if not safe_rel(rel):
-                continue
-            p = d / rel
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_bytes(data)
-        if reason == "deleted-hub":
-            for rel, data in files.items():
-                if (d / rel).read_bytes() != data:
-                    raise OSError(f"backup verification failed for {rel}")
-        log(f"  backup -> {d}")
+        dest = transfer.backup_dir(reason, self.backup_root) / where / name
+        transfer.backup(dest, files)
+        log(f"  backup -> {dest}")
 
     def hub_files(self, sk: dict) -> tuple[dict[str, bytes], dict[str, str]]:
-        """({path: bytes} for text files, {path: digest} for binaries the API cannot serve)."""
-        files, skipped = {}, {}
-        for f in sk.get("files") or []:
-            p = f["path"]
-            if not safe_rel(p):
-                continue
-            try:
-                files[p] = self.hub.get_file(sk["id"], p)
-                if sha256_bytes(files[p]) != f["digest"].split(":", 1)[-1]:
-                    raise ValueError(f"digest mismatch for {p}; retry sync with fresh Hub metadata")
-            except BinaryFile:
-                skipped[p] = f["digest"].split(":", 1)[-1]
-        return files, skipped
+        return transfer.hub_files(self.hub, sk)
 
     def _record(self, name: str, sk: dict, base: dict, gids: set[str], binary_missing: dict | None = None) -> None:
         ent = {"id": sk["id"], "base": base, "groups": sorted(set(sk.get("groupIds") or []) & gids)}
@@ -243,6 +222,8 @@ class Store:
                     problems.append(f"{p} (binary or oversized, exists only on the hub)")
                 continue
             if excluded and data is not None:
+                if sha256_bytes(data) != hub[p]:
+                    raise ValueError(f"digest mismatch for {p}; retry sync with fresh Hub metadata")
                 extra[p] = data  # this machine ignores the file; keep the hub's copy
         if problems:
             self.warn_once(
@@ -264,15 +245,11 @@ class Store:
         if self.dry:
             return sk or {"id": "?", "name": name, "groupIds": add}
         payload = self.local.read_all(name)
-        if {path: sha256_bytes(data) for path, data in payload.items()} != real:
+        if transfer.digests(payload) != real:
             raise ValueError("local files changed before upload; retry when editing is complete")
         payload.update({p: b for p, b in extra.items() if p not in payload})
         try:
-            data = (
-                self.hub.upload_skill(name, payload)
-                if local
-                else self.hub.upload_skill(name, payload, expected_version=sk.get("version") if sk else None)
-            )
+            data = self.hub.upload_skill(name, payload, expected_version=sk.get("version") if sk else None)
         except VersionConflict:
             # A daemon retry must not silently turn this race into a local-wins conflict.
             self.pause(name)
@@ -328,9 +305,13 @@ class Store:
         self._log("DROP", name, f"({why})")
         if self.dry:
             return
-        if name in self.local.names() or self.local.path(name).exists():
-            self.backup(reason, name, self.local.read_all(name) if name in self.local.names() else {})
-            self.local.remove_skill(name)
+        if self.local.path(name).exists() or self.local.path(name).is_symlink():
+            path = self.local.path(name)
+            if path.is_symlink():
+                self.backup(reason, name, self.local.read_all(name))
+                path.unlink()
+            else:
+                transfer.archive(path, transfer.backup_dir(reason, self.backup_root) / "store" / name)
         self.state["skills"].pop(name, None)
 
     def _publish(self, name: str, sk: dict, gid: str, group: str) -> dict:
@@ -415,6 +396,9 @@ class Store:
                 publish_to.setdefault(it.name, []).append(it.group_id)
         local_names = set(self.local.names())
         invalid_dirs = set(self.local.dirs()) - local_names
+        for name in self.skipped:
+            self.blocked.add(name)
+            self.warn_once(name, "skipped", f"{name}: skipped during connect; review before sync --resume {name}")
         for name in self.imports:
             self.blocked.add(name)
             self.warn_once(name, "import", f"{name}: interrupted import; include the original view and review edits")
@@ -446,7 +430,7 @@ class Store:
             self._log("RECOVER", name, "interrupted download")
             plan.append(("download-backup" if edited else "download", name, sk, actual))
         for name in names:
-            if name in self.failed or name in self.downloads or name in self.imports:
+            if name in self.skipped or name in self.failed or name in self.downloads or name in self.imports:
                 continue
             st = self.state["skills"].get(name)
             sk = cat.get(name)

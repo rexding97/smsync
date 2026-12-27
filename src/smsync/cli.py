@@ -3,22 +3,49 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import getpass
 import json
 import os
 import socket
 import sys
-import time
-from importlib import resources
 from pathlib import Path
 
-from . import __version__, agents, clients, hubconnect, importer, mcpimport, service, tomledit
+from . import __version__, agents, coordination, hubconnect, importer, service, tomledit
 from . import sources as srcmod
+from .cli_agents import (
+    _confirm,
+    cmd_agents,
+    cmd_clients_write,
+)
+from .cli_mcp import (
+    add_server,
+    cmd_mcp_list,
+    cmd_mcp_remove,
+    cmd_mcp_serve,
+    cmd_mcp_tools,
+    import_servers,
+)
+from .cli_runtime import (
+    _auto_key_scope,
+    _gateway_probe,
+    _resolve_project,
+    _syncer,
+    _views,
+    run_daemon,
+)
+from .cli_skills import (
+    _store_dir,
+    cmd_group_off,
+    cmd_group_on,
+    cmd_skill_check,
+    cmd_skill_install,
+    cmd_skill_off,
+    cmd_skill_on,
+    cmd_skill_source,
+    cmd_skill_update,
+)
 from .config import (
     PROJECT_FILE,
-    View,
-    find_project_root,
     load_credentials_file,
     load_project,
     load_user_config,
@@ -33,10 +60,8 @@ from .config import (
 from .history import History
 from .hub import Credentials, Hub, HubError
 from .keys import sync_mcp_key_scope, wanted_groups
-from .localfs import SkillDir, valid_name
+from .localfs import valid_name
 from .localhub import LocalHub
-from .mcpconfig import McpConfig, group_server_names, server_kind
-from .sync import Syncer
 from .util import SmsyncError, atomic_write, config_dir, data_dir, log, read_json, set_verbose, warn
 
 HOST = socket.gethostname().split(".")[0]
@@ -62,51 +87,8 @@ def _backend(cfg):
     return _hub(cfg)
 
 
-def _views(cfg) -> list[View]:
-    """Every configured view: the personal one plus all registered projects."""
-    out: list[View] = []
-    g = cfg.global_view()
-    if g:
-        out.append(g)
-    for root in registered_projects():
-        try:
-            v = load_project(root).view()
-        except SmsyncError as e:
-            warn(f"skipping project {root}: {e}")
-            continue
-        if v:
-            out.append(v)
-    return out
-
-
-def _syncer(cfg, hub: Hub, **kw) -> Syncer:
-    views = _views(cfg)
-    if not views:
-        raise SmsyncError("nothing to sync (no [global] groups and no registered projects)")
-    return Syncer(hub, views, cfg.store_dir, cfg.exclude_files, max_delete=cfg.max_delete, history=cfg.history, **kw)
-
-
 def _groups_by_name(hub) -> dict[str, dict]:
     return {g["name"]: g for g in hub.list_groups()}
-
-
-def _lock():
-    d = data_dir()
-    d.mkdir(parents=True, exist_ok=True)
-    fh = open(d / "lock", "w")  # noqa: SIM115 - held for the process lifetime
-    try:
-        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise SmsyncError("another smsync sync/daemon is running (stop it first: smsync service stop)") from None
-    return fh
-
-
-def _resolve_project(path: str | None) -> Path:
-    start = Path(path or ".").resolve()
-    root = find_project_root(start)
-    if not root:
-        raise SmsyncError(f"no {PROJECT_FILE} found in {start} or its parents (run `smsync project init`)")
-    return root
 
 
 # ------------------------------------------------------------------ init / login
@@ -178,14 +160,19 @@ def cmd_logout(a) -> int:
     _need_hub(cfg, "logout")
     creds = load_credentials_file()
     hub = _hub(cfg)
+    failed = False
     for kid in (creds.get("mcp_key_id"), creds.get("api_key_id")):
         if kid:
             try:
                 hub.delete_key(kid)
             except HubError as e:
+                failed = True
                 warn(f"could not delete hub key {kid}: {e}")
     save_credentials_file({})
     (config_dir() / "env").unlink(missing_ok=True)
+    if failed:
+        warn("removed local credentials; check outstanding keys on the Hub")
+        return 2
     log("removed local credentials and revoked smsync keys on the hub")
     return 0
 
@@ -204,119 +191,20 @@ def cmd_sync(a) -> int:
             raise SmsyncError(f"{root} is not registered (smsync project add {root})")
     elif a.global_only:
         only = {"global"}
-    lock = None if a.dry_run else _lock()
     hub = _backend(cfg)
     s = _syncer(cfg, hub, dry_run=a.dry_run, debounce=False, force_upload=set(a.force_upload or []), only=only)
     acts = s.cycle(resume=set(a.resume or []))
     if not a.dry_run and not cfg.local:
         _auto_key_scope(hub, [vs.v for vs in s.views], {})
     log(("planned" if a.dry_run else "done") + f": {len(acts)} change(s), {len(s.views)} view(s)")
-    del lock
     if s.store.failed or s.store.blocked:
         warn(f"sync incomplete: {len(s.store.failed)} failed, {len(s.store.blocked)} blocked")
         return 2 if s.store.failed else 3
     return 0
 
 
-def _gateway_hub(cfg) -> tuple[str, str] | None:
-    """Hybrid mode: (hub URL, MCP key) when a hub is configured; the gateway adds its groups."""
-    if cfg.local:
-        return None
-    tok = load_credentials_file().get("mcp_token")
-    if not tok:
-        warn("gateway: no MCP key for the hub yet (smsync key ensure); serving this machine's servers only")
-        return None
-    return cfg.hub_url, tok
-
-
-def _gateway_token(cfg) -> str | None:
-    if not cfg.local_token:
-        return None
-    tok = load_credentials_file().get("local_token")
-    if not tok:
-        warn("gateway: local_token = true but no key yet (smsync key ensure); refusing all requests")
-        return "smsync-no-key-yet-" + os.urandom(8).hex()
-    return tok
-
-
-class _GatewayRunner:
-    """Keeps the daemon's HTTP gateway in line with the config (started, re-keyed, moved, stopped)."""
-
-    def __init__(self):
-        self.http = None
-        self.port = None
-
-    def apply(self, cfg) -> None:
-        from .gateway import Gateway, HttpGateway
-
-        if not cfg.gateway:
-            if self.http:
-                self.http.stop()
-                self.http = None
-                log("[gateway] stopped (gateway = false)")
-            return
-        if self.http and self.port != cfg.gateway_port:
-            self.http.stop()
-            self.http = None
-        if self.http is None:
-            try:
-                self.http = HttpGateway(Gateway(hub=_gateway_hub(cfg)), cfg.gateway_port, _gateway_token(cfg))
-            except SmsyncError as e:
-                warn(str(e))
-                return
-            self.port = cfg.gateway_port
-            self.http.start()
-        else:
-            self.http.gateway.set_hub(_gateway_hub(cfg))
-            self.http.set_token(_gateway_token(cfg))
-            self.http.gateway.reload()
-
-
 def cmd_daemon(a) -> int:
-    lock = _lock()
-    gw = _GatewayRunner()
-    syncer: Syncer | None = None
-    stamp = None
-    key_memo: dict = {}
-    cycles = 0
-    cfg = load_user_config()
-    where = "local mode" if cfg.local else f"hub {cfg.hub_url}"
-    log(f"smsync {__version__} daemon started ({where}, every {cfg.interval}s)")
-    while True:
-        try:
-            files = [user_config_path()] + [p / PROJECT_FILE for p in registered_projects()]
-            files.append(data_dir() / "projects.json")
-            files.append(config_dir() / "credentials.json")
-            new_stamp = tuple((str(f), f.stat().st_mtime if f.exists() else 0) for f in files)
-            found = tuple(agents.detected()) if cfg.agents_auto else ()
-            new_stamp += (found,)
-            if new_stamp != stamp or syncer is None:
-                if stamp is not None and stamp[-1] and found != stamp[-1]:
-                    for k in sorted(set(found) - set(stamp[-1])):
-                        log(
-                            f"detected {agents.AGENTS[k].name}: its skills are linked if needed; "
-                            "add its MCP entry with `smsync clients write --user`"
-                        )
-                cfg = load_user_config()
-                gw.apply(cfg)
-                fresh = _syncer(cfg, _backend(cfg))
-                if syncer:
-                    fresh.adopt_runtime(syncer)
-                syncer, stamp = fresh, new_stamp
-                log("views:", "; ".join(f"{vs.v.dir} <- {','.join(vs.v.groups)} ({vs.v.mode})" for vs in syncer.views))
-                cycles = 0
-            syncer.cycle()
-            if isinstance(syncer.hub, LocalHub):
-                syncer.hub.reload()  # mcp.json / registry may have been edited by a command
-            elif cycles % max(1, 600 // max(5, cfg.interval)) == 0:  # on (re)load, then about every 10 minutes
-                _auto_key_scope(syncer.hub, [vs.v for vs in syncer.views], key_memo)
-            cycles += 1
-        except SmsyncError as e:
-            warn(f"cycle failed: {e}")
-        except Exception as e:  # never let the daemon die on an unexpected error
-            warn(f"cycle crashed: {e!r}")
-        time.sleep(max(5, cfg.interval))
-    del lock
+    return run_daemon(_backend)
 
 
 def cmd_status(a) -> int:
@@ -324,10 +212,12 @@ def cmd_status(a) -> int:
     creds = None if cfg.local else resolve_credentials()
     state = data_dir() / "state"
     st = read_json(state / "store.json", {}) or {}
+    record = coordination.pending()
+    migration = {k: record[k] for k in ("direction", "step")} if record else None
     recovery = {
         "downloads": sorted(st.get("downloads", {})),
         "imports": {name: entry["view"] for name, entry in st.get("imports", {}).items()},
-        "paused": sorted(st.get("races", {})),
+        "paused": sorted(set(st.get("races", {})) | set(st.get("skipped", {}))),
     }
     views = []
     for v in _views(cfg):
@@ -359,6 +249,7 @@ def cmd_status(a) -> int:
                     "service": daemon,
                     "store": {"dir": str(cfg.store_dir), "skills": count},
                     "recovery": recovery,
+                    "migration": migration,
                     "views": views,
                 },
                 ensure_ascii=False,
@@ -376,6 +267,8 @@ def cmd_status(a) -> int:
         print(f"gateway:  {gateway}")
     print(f"service:  {daemon}")
     print(f"store:    {cfg.store_dir} ({count} skills synced)")
+    if migration:
+        print(f"migration: hub {migration['direction']} ({migration['step']}); rerun with the same settings")
     for kind, entries in recovery.items():
         if entries:
             print(f"          {kind}: {', '.join(sorted(entries))}")
@@ -607,25 +500,6 @@ def cmd_key_ensure(a) -> int:
     return 0
 
 
-def _auto_key_scope(hub: Hub, views, memo: dict) -> None:
-    """Daemon/sync helper: keep the MCP key scoped to the views' groups; warn once per state."""
-    try:
-        st, missing = sync_mcp_key_scope(hub, views)
-    except Exception as e:
-        warn(f"MCP key scope check failed: {e}")
-        return
-    if st == "updated":
-        log(f"MCP key scope updated -> groups {wanted_groups(views)}")
-    note = None
-    if st == "gone":
-        note = "the MCP key was deleted on the hub; run `smsync key ensure` to create a new one"
-    elif missing:
-        note = f"MCP key does not cover groups missing on the hub yet: {missing}"
-    if note and memo.get("note") != note:
-        warn(note)
-    memo["note"] = note
-
-
 def _local_token_ensure(cfg) -> int:
     """Local mode: a key for the local gateway, only when `[mcp] local_token = true`."""
     if not cfg.local_token:
@@ -643,19 +517,6 @@ def _local_token_ensure(cfg) -> int:
     return 0
 
 
-def _gateway_probe(cfg) -> str:
-    import urllib.request
-
-    try:
-        with urllib.request.urlopen(f"{cfg.gateway_url}/healthz", timeout=3) as r:
-            body = r.read().decode(errors="replace")
-    except Exception as e:
-        raise SmsyncError(
-            f"{cfg.gateway_url} not answering ({e}); is the service running? (smsync service install)"
-        ) from None
-    return f"{cfg.gateway_url} ({body.strip()})"
-
-
 def cmd_env(a) -> int:
     cfg = load_user_config()
     creds = load_credentials_file()
@@ -663,191 +524,6 @@ def cmd_env(a) -> int:
     if not tok:
         raise SmsyncError("no MCP key yet (run `smsync key ensure`)")
     print(f"export {cfg.mcp_env_var}={tok}")
-    return 0
-
-
-# ------------------------------------------------------------------ clients
-def _chosen_clients(a) -> list[str] | None:
-    if not a.clients:
-        return None
-    out = [c.strip() for c in a.clients.split(",") if c.strip()]
-    for c in out:
-        agents.get(c)  # unknown names fail here
-    return out
-
-
-def _skip_no_mcp(keys: list[str]) -> list[str]:
-    out = []
-    for k in keys:
-        ag = agents.get(k)
-        if ag.mcp:
-            out.append(k)
-        else:
-            log(f"{k:9} skipped    {ag.name}: {ag.no_mcp}")
-    return out
-
-
-_NO_CHANGE = ("unchanged", "present", "exists")
-
-
-def _edits_files(client: str) -> bool:
-    m = agents.AGENTS[client].mcp
-    return m.user_cli or m.fmt in ("json", "toml")
-
-
-def _confirm(question: str) -> bool:
-    try:
-        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
-    except EOFError:
-        return False
-
-
-def _client_target(cfg) -> tuple[str, str | None]:
-    """(base URL, env var with the key or None) that agents' MCP entries point at."""
-    if cfg.gateway:
-        return cfg.gateway_url, (cfg.mcp_env_var if cfg.local_token else None)
-    if cfg.local:
-        raise SmsyncError("local mode with `gateway = false`: there is no MCP endpoint to point agents at")
-    return cfg.hub_url, cfg.mcp_env_var
-
-
-def cmd_clients_write(a) -> int:
-    cfg = load_user_config()
-    base, env_var = _client_target(cfg)
-    creds = load_credentials_file()
-    if env_var and not creds.get("local_token" if cfg.gateway else "mcp_token"):
-        warn(f"no key yet; configs will reference ${env_var}, create it with `smsync key ensure`")
-    chosen = _chosen_clients(a)
-    if a.user:
-        gv = cfg.global_view()
-        if not gv:
-            raise SmsyncError("[global] groups are not configured")
-        keys = [
-            k for k in _skip_no_mcp(chosen or cfg.agents) if agents.AGENTS[k].mcp.user or agents.AGENTS[k].mcp.user_cli
-        ]
-
-        def run(only: list[str], dry: bool) -> list[tuple[str, str, str]]:
-            return clients.write_user(only, base, gv.active_groups, env_var, cfg.mcp_server_name, dry)
-
-    else:
-        root = _resolve_project(a.project)
-        pc = load_project(root)
-        enabled = {c: True for c in _skip_no_mcp(chosen)} if chosen else dict(pc.clients)
-        for c, on in enabled.items():
-            ag = agents.get(c)
-            if on and ag.mcp and not ag.mcp.project:
-                log(f"{c:9} skipped    {ag.name} has no project MCP file; use `smsync clients write --user`")
-        keys = [c for c, on in enabled.items() if on and agents.get(c).mcp]
-
-        def run(only: list[str], dry: bool) -> list[tuple[str, str, str]]:
-            res = clients.write_project(
-                root,
-                {c: True for c in only},
-                base,
-                [g for g in pc.groups if g not in pc.disabled_groups],
-                env_var,
-                cfg.mcp_server_name,
-                dry,
-            )
-            return [(c, str(p), st) for c, p, st in res]
-
-    if not a.dry_run and not a.yes and sys.stdin.isatty():
-        # show what would change in files smsync edits, and ask first
-        plan = [r for r in run([k for k in keys if _edits_files(k)], True) if r[2] not in _NO_CHANGE]
-        if plan:
-            for client, where, st in plan:
-                print(f"  {client:9} {st:10} {where}")
-            if not _confirm(f"write these {len(plan)} MCP config change(s)?"):
-                log("nothing written (pass --yes to skip this question)")
-                return 1
-    for client, where, st in run(keys, a.dry_run):
-        log(f"{client:9} {st:10} {where}")
-        note = agents.AGENTS[client].mcp.note
-        if note and st not in _NO_CHANGE:
-            log(f"{'':9} {'':10} note: {note}")
-    if env_var:
-        log(f"clients read the key from ${env_var}; make sure it is exported (smsync env)")
-    else:
-        log(f"clients connect to the local gateway {base}/mcp/<group> (no key needed; the service must run)")
-    return 0
-
-
-def cmd_agents(a) -> int:
-    """Table of known agents: where they read skills, where smsync puts their MCP entries."""
-    if a.detect:
-        return _agents_detect()
-    try:
-        mine = set(load_user_config().agents)
-    except SmsyncError:
-        mine = set(agents.DEFAULT_AGENTS)
-    home = str(Path.home())
-
-    def short(p) -> str:
-        s = str(p)
-        return "~" + s[len(home) :] if s.startswith(home) else s
-
-    for k, ag in agents.AGENTS.items():
-        mark = "*" if k in mine else " "
-        skills = f"links -> {short(ag.user_skills())}" if ag.user_skills else "reads ~/.agents/skills"
-        if ag.mcp:
-            m = ag.mcp
-            user = "claude mcp (CLI)" if m.user_cli else (short(m.user()) if m.user else "-")
-            how = "" if m.fmt in ("json", "toml") else "  [snippet to paste]"
-            mcp = f"{user} | {m.project or '-'}{how}"
-        else:
-            mcp = f"not written: {ag.no_mcp}"
-        print(f"{mark} {k:10} {ag.name}")
-        print(f"  {'':10} skills: {skills}")
-        print(f"  {'':10} mcp:    {mcp}")
-        for note in (ag.skills_note, ag.mcp.note if ag.mcp else ""):
-            if note:
-                print(f"  {'':10} note:   {note}")
-    print("\n* = in `agents` of your config. Project files: list them under [clients] in smsync.toml.")
-    return 0
-
-
-def _agents_detect() -> int:
-    try:
-        cfg = load_user_config()
-    except SmsyncError:
-        cfg = None
-    mine = set(cfg.agents) if cfg else set()
-    found = agents.detected()
-    if not found:
-        print("no supported agent detected on this machine")
-    for k in found:
-        mark = "*" if k in mine else " "
-        print(f"{mark} {k:11} {agents.AGENTS[k].name:40} ({', '.join(agents.detect(k))})")
-    print("\n* = in use by your config.")
-    if cfg and not cfg.agents_auto:
-        missing = [k for k in found if k not in mine]
-        if missing:
-            print(f"detected but not in `agents`: {', '.join(missing)}")
-        print('set `agents = "auto"` in your config to follow detection (an agent missed by detection,')
-        print('e.g. an IDE without a command, can be added: agents = ["auto", "trae"])')
-    print("MCP entries for these: `smsync clients write --user` (shows the changes and asks first)")
-    return 0
-
-
-# ------------------------------------------------------------------ skill & service & doctor
-def bundled_skill() -> str:
-    try:
-        return (resources.files("smsync") / "data" / "SKILL.md").read_text(encoding="utf-8")
-    except (FileNotFoundError, ModuleNotFoundError):
-        dev = Path(__file__).resolve().parents[2] / "skills" / "smsync" / "SKILL.md"
-        return dev.read_text(encoding="utf-8")
-
-
-def cmd_skill_install(a) -> int:
-    cfg = load_user_config() if user_config_path().exists() else None
-    d = (
-        Path(a.dir).expanduser()
-        if a.dir
-        else (cfg.global_view().dir if cfg and cfg.global_view() else Path("~/.agents/skills").expanduser())
-    )
-    p = d / "smsync" / "SKILL.md"
-    atomic_write(p, bundled_skill().encode(), 0o644)
-    log(f"installed the smsync skill to {p}")
     return 0
 
 
@@ -1012,178 +688,6 @@ def _is_utf8(b: bytes) -> bool:
         return False
 
 
-def _store_dir(cfg) -> SkillDir:
-    return SkillDir(cfg.store_dir, cfg.exclude_files)
-
-
-def cmd_skill_check(a) -> int:
-    cfg = load_user_config()
-    src = srcmod.Sources()
-    names = [a.name] if a.name else sorted(src.skills)
-    if not names:
-        print("no skill has a recorded source (smsync skill add, smsync import skills, smsync skill source)")
-        return 0
-    store = _store_dir(cfg)
-    for n in names:
-        rec = src.get(n)
-        if rec is None:
-            print(f"{n}\tno recorded source")
-            continue
-        try:
-            latest = srcmod.resolve_commit(rec["repo"], rec.get("ref"))
-        except SmsyncError as e:
-            print(f"{n}\t{rec['repo']}\tERROR {e}")
-            continue
-        local = "edited here" if n in store.names() and rec.get("base") and store.scan(n) != rec["base"] else ""
-        if rec.get("commit") == latest:
-            state = "up to date"
-        else:
-            state = f"update available ({(rec.get('commit') or '?')[:7]} -> {latest[:7]})"
-        print(f"{n}\t{rec['repo']}\t{state}" + (f"\t{local}" if local else ""))
-    return 0
-
-
-def cmd_skill_update(a) -> int:
-    """Bring skills up to date with their source; local edits are never overwritten silently."""
-    cfg = load_user_config()
-    src = srcmod.Sources()
-    names = a.names or sorted(src.skills)
-    store = _store_dir(cfg)
-    hist = History(cfg.store_dir, cfg.history)
-    changed = 0
-    for n in names:
-        rec = src.get(n)
-        if rec is None:
-            warn(f"{n}: no recorded source (smsync skill source {n} OWNER/REPO[@SKILL])")
-            continue
-        if n not in store.names():
-            warn(f"{n}: not in the store (is it in one of your groups?)")
-            continue
-        spec = srcmod.Spec(rec["repo"], n, rec.get("ref"), rec.get("path"))
-        latest = srcmod.resolve_commit(spec.repo, spec.ref)
-        if rec.get("commit") == latest and not a.force:
-            log(f"{n}: up to date ({latest[:7]})")
-            continue
-        _name, commit, path, files = srcmod.fetch(spec, latest)
-        U, S, B = srcmod.digests(files), store.scan(n), rec.get("base")
-        if U == S:
-            log(f"{n}: content already matches {spec.repo}@{commit[:7]}")
-        elif B is not None and S != B and not a.force:
-            warn(
-                f"{n}: edited here since it was fetched, and {spec.repo} changed too; not overwriting. "
-                f"Merge by hand, or `smsync skill update {n} --force` (your version stays in `smsync history {n}`)"
-            )
-            continue
-        else:
-            hist.commit("edit " + n)  # the current version is in the history before it is replaced
-            store.write_skill(n, files)
-            log(f"{n}: updated to {spec.repo}@{commit[:7]} ({len(files)} files); the next sync publishes it")
-            changed += 1
-        src.set(n, spec.repo, spec.ref, path, commit, U)
-        src.save()
-    if changed:
-        hist.commit("update " + ", ".join(a.names or []) if a.names else "skill update")
-    return 0
-
-
-def cmd_skill_source(a) -> int:
-    """Record (or with --clear forget) where a skill comes from, for `skill check/update`."""
-    cfg = load_user_config()
-    src = srcmod.Sources()
-    if a.clear:
-        src.drop(a.name)
-        src.save()
-        log(f"{a.name}: source forgotten")
-        return 0
-    if not a.spec:
-        rec = src.get(a.name)
-        print(
-            f"{a.name}: "
-            + (f"{rec['repo']} path={rec.get('path')!r} commit={rec.get('commit')}" if rec else "no source")
-        )
-        return 0
-    spec = srcmod.parse_spec(a.spec)
-    if spec.skill is None and spec.path is None:
-        spec.skill = a.name
-    store = _store_dir(cfg)
-    if a.name not in store.names():
-        raise SmsyncError(f"{a.name!r} is not in the store")
-    name, commit, path, files = srcmod.fetch(spec)
-    if name != a.name:
-        raise SmsyncError(f"{spec.label()} is a skill named {name!r}, not {a.name!r}")
-    same = srcmod.digests(files) == store.scan(a.name)
-    # matching content: up to date at that commit. Otherwise the local copy counts as unmodified
-    # (base = local) and the next `skill update` replaces it with the upstream version.
-    src.set(a.name, spec.repo, spec.ref, path, commit if same else None, store.scan(a.name))
-    src.save()
-    log(
-        f"{a.name}: source {spec.repo} ({path or 'repository root'})"
-        + ("" if same else "; differs from upstream, `smsync skill update` will fetch it")
-    )
-    return 0
-
-
-def _view_file(a, cfg) -> tuple[Path, str | None]:
-    """(file, table) holding the [global] or the project view settings."""
-    if getattr(a, "project", None):
-        root = _resolve_project(a.project)
-        return root / PROJECT_FILE, None
-    return cfg.path, "global"
-
-
-def cmd_skill_off(a, on: bool = False) -> int:
-    cfg = load_user_config()
-    path, table = _view_file(a, cfg)
-    cur = tomledit.get_list(path, table, "exclude")
-    if on:
-        if a.name not in cur:
-            hits = [p for p in cur if __import__("fnmatch").fnmatch(a.name, p)]
-            if hits:
-                raise SmsyncError(f"{a.name} is hidden by the pattern(s) {hits} in `exclude` of {path}; edit them")
-            log(f"{a.name} is not off in {path}")
-            return 0
-        new = [x for x in cur if x != a.name]
-    else:
-        if a.name in cur:
-            log(f"{a.name} is already off in {path}")
-            return 0
-        new = cur + [a.name]
-    tomledit.set_list(path, table, "exclude", new)
-    where = "this project" if table is None else "your personal view"
-    log(f"{a.name}: {'on' if on else 'off'} in {where} ({path}); applied on the next sync")
-    return 0
-
-
-def cmd_skill_on(a) -> int:
-    return cmd_skill_off(a, on=True)
-
-
-def cmd_group_off(a, on: bool = False) -> int:
-    cfg = load_user_config()
-    path, table = _view_file(a, cfg)
-    groups = tomledit.get_list(path, table, "groups")
-    if a.name not in groups:
-        raise SmsyncError(f"{a.name!r} is not one of the groups {groups} in {path}")
-    if not on and groups and groups[0] == a.name:
-        raise SmsyncError(f"{a.name!r} is the first group (it owns new skills) and cannot be turned off")
-    cur = tomledit.get_list(path, table, "disabled_groups")
-    new = [g for g in cur if g != a.name] if on else (cur if a.name in cur else cur + [a.name])
-    if new == cur:
-        log(f"group {a.name} is already {'on' if on else 'off'} in {path}")
-        return 0
-    tomledit.set_list(path, table, "disabled_groups", new)
-    log(
-        f"group {a.name}: {'on' if on else 'off'} in {path}; its skills "
-        + ("come back" if on else "stay in the store but leave this view")
-        + " on the next sync"
-    )
-    return 0
-
-
-def cmd_group_on(a) -> int:
-    return cmd_group_off(a, on=True)
-
-
 def cmd_group_delete(a) -> int:
     cfg = load_user_config()
     hub = _backend(cfg)
@@ -1218,10 +722,11 @@ def cmd_import_skills(a) -> int:
         log("nothing to import: every skill found is already managed by SMsync")
         return 0
     print("\n".join(lines))
+    blocked = any(it.skip for it in items.values())
     todo = [it for it in items.values() if it.chosen and not it.skip and not all(c.kind == "store" for c in it.copies)]
     if a.dry_run or not todo:
         log("dry run: nothing changed" if a.dry_run else "nothing to do")
-        return 0
+        return 3 if blocked else 0
     if not a.yes:
         if not sys.stdin.isatty():
             log("not a terminal: pass --yes to import (or --dry-run to only look)")
@@ -1232,199 +737,23 @@ def cmd_import_skills(a) -> int:
         items, gv, cfg.store_dir, cfg.exclude_files, History(cfg.store_dir, cfg.history), srcmod.Sources()
     )
     log(f"imported {n} skill(s)")
-    _sync_now(cfg)
-    return 0
+    return _sync_now(cfg) or (3 if blocked else 0)
 
 
-def _sync_now(cfg) -> None:
-    """Run one cycle now if no daemon holds the lock; otherwise the service picks the change up."""
-    try:
-        lock = _lock()
-    except SmsyncError:
-        log("the service is running and picks this up within a cycle")
-        return
-    try:
-        s = _syncer(cfg, _backend(cfg), debounce=False)
-        acts = s.cycle()
-        log(f"synced: {len(acts)} change(s)")
-    finally:
-        del lock
-
-
-# ------------------------------------------------------------------ MCP servers
-def _default_group(cfg, given: str | None) -> str:
-    gv = cfg.global_view()
-    g = given or (gv.groups[0] if gv else None)
-    if not g:
-        raise SmsyncError("no --group given and no [global] groups configured")
-    return g
-
-
-def _mcp_group(cfg, mc: McpConfig, name: str) -> None:
-    """Make sure `name` can hold this machine's servers (local: must exist; hub: mirrored locally)."""
-    if mc.group(name) is not None:
-        return
-    if cfg.local:
-        raise SmsyncError(f"group {name!r} does not exist (smsync group create {name})")
-    if name not in _groups_by_name(_hub(cfg)):
-        raise SmsyncError(f"group {name!r} does not exist on the hub (smsync group create {name})")
-    mc.ensure_group(name)
-
-
-def _kv(items: list[str] | None, sep: str, what: str) -> dict[str, str]:
-    out = {}
-    for it in items or []:
-        if sep not in it:
-            raise SmsyncError(f"--{what} expects KEY{sep}VALUE, got {it!r}")
-        k, v = it.split(sep, 1)
-        out[k.strip()] = v.strip()
-    return out
-
-
-def cmd_mcp_list(a) -> int:
-    cfg = load_user_config()
-    mc = McpConfig()
-    local_only = set(mc.local_only())
-    if not mc.servers:
-        print(f"no MCP servers in {mc.path} (smsync mcp add, smsync import mcp)")
-    for n, c in sorted(mc.servers.items()):
-        groups = [g["name"] for g in mc.groups if n in group_server_names(g)]
-        what = c.get("command", "") + " " + " ".join(c.get("args") or []) if c.get("command") else c.get("url", "")
-        flags = ("" if c.get("enabled", True) is not False else " [disabled]") + (
-            " [this machine only]" if n in local_only and not cfg.local else ""
-        )
-        print(f"{n}\t{server_kind(c)}\tgroups={','.join(groups) or '-'}\t{what.strip()[:70]}{flags}")
-    if cfg.gateway:
-        print(f"\ngateway: {cfg.gateway_url}/mcp/<group>" + ("" if cfg.local else "  (+ the hub's groups)"))
-    return 0
+def _sync_now(cfg) -> int:
+    """Caller already holds the writer lock."""
+    s = _syncer(cfg, _backend(cfg), debounce=False)
+    acts = s.cycle()
+    log(f"synced: {len(acts)} change(s)")
+    return 2 if s.store.failed else 3 if s.store.blocked else 0
 
 
 def cmd_mcp_add(a) -> int:
-    cfg = load_user_config()
-    mc = McpConfig()
-    cmd = list(a.command or [])
-    if cmd and cmd[0] == "--":
-        cmd = cmd[1:]
-    if bool(cmd) == bool(a.url):
-        raise SmsyncError("give either a command (smsync mcp add NAME -- npx -y pkg) or --url URL")
-    if cmd:
-        server: dict = {"command": cmd[0], "args": cmd[1:]}
-        env = _kv(a.env, "=", "env")
-        if env:
-            server["env"] = env
-    else:
-        server = {"type": "streamable-http", "url": a.url}
-        headers = _kv(a.header, ":", "header")
-        if headers:
-            server["headers"] = headers
-    group = _default_group(cfg, a.group)
-    _mcp_group(cfg, mc, group)
-    st = mc.add_server(a.name, server, replace=a.replace)
-    mc.bind(group, a.name)
-    if not cfg.local:
-        mc.set_local_only(a.name, True)
-    mc.save()
-    log(f"{a.name}: {st}, in group {group} ({mc.path})")
-    if not cfg.gateway:
-        log("note: the gateway is off (`gateway = false` under [mcp]); agents reach this server only through it")
-    else:
-        log(f"agents connected to {cfg.gateway_url}/mcp/{group} see its tools as {a.name}-<tool>")
-    return 0
-
-
-def cmd_mcp_remove(a) -> int:
-    mc = McpConfig()
-    mc.remove_server(a.name)
-    mc.save()
-    log(f"removed {a.name} from {mc.path}")
-    return 0
-
-
-def _gateway_for_cli(cfg):
-    from .gateway import Gateway
-
-    return Gateway(hub=_gateway_hub(cfg) if not cfg.local else None)
-
-
-def cmd_mcp_tools(a) -> int:
-    """Start a group's servers and list their tools: a quick end-to-end check."""
-    cfg = load_user_config()
-    gw = _gateway_for_cli(cfg)
-    try:
-        groups = [a.group] if a.group else (gw.group_names() or [_default_group(cfg, None)])
-        for g in groups:
-            if not gw.has_group(g):
-                raise SmsyncError(f"no group {g!r} (groups: {', '.join(gw.group_names()) or '-'})")
-            tools, failed = gw.list_tools(g)
-            print(f"{g}: {len(tools)} tool(s)")
-            for t in tools:
-                print(f"  {t['name']}")
-            for f in failed:
-                print(f"  ! {f}")
-    finally:
-        gw.close()
-    return 0
-
-
-def cmd_mcp_serve(a) -> int:
-    """stdio MCP server for one group (for agents launched without the service)."""
-    from .gateway import serve_stdio
-
-    real_out = sys.stdout.buffer
-    sys.stdout = sys.stderr  # logs must never reach the protocol stream
-    cfg = load_user_config()
-    gw = _gateway_for_cli(cfg)
-    if not gw.has_group(a.group):
-        raise SmsyncError(f"no group {a.group!r} (groups: {', '.join(gw.group_names()) or '-'})")
-    serve_stdio(gw, a.group, sys.stdin.buffer, real_out)
-    return 0
+    return add_server(a, _hub)
 
 
 def cmd_import_mcp(a) -> int:
-    cfg = load_user_config()
-    mc = McpConfig()
-    group = _default_group(cfg, a.group)
-    _mcp_group(cfg, mc, group)
-    ours = {cfg.mcp_server_name} | {
-        f"{cfg.mcp_server_name}-{g}" for g in (cfg.global_view().groups if cfg.global_view() else [])
-    }
-    urls = [cfg.gateway_url] + ([cfg.hub_url.rstrip("/") + "/mcp/"] if cfg.hub_url else [])
-    only = _chosen_clients(a)
-    found, notes = mcpimport.scan(ours, urls, only)
-    for n in notes:
-        log(f"note: {n}")
-    if not found:
-        log("no MCP servers to import in the agents' user configs")
-        return 0
-    items = mcpimport.plan(found, mc, a.prefer)
-    print("\n".join(mcpimport.describe(items)))
-    todo = [it for it in items.values() if it.status in ("add", "same")]
-    if a.dry_run or not todo:
-        log("dry run: nothing changed" if a.dry_run else "nothing to import")
-        return 0
-    keep = a.keep or not cfg.gateway
-    if not cfg.gateway and not a.keep:
-        warn("the gateway is off (`gateway = false`): the servers are imported, but left in the agents too")
-    if not a.yes:
-        if not sys.stdin.isatty():
-            log("not a terminal: pass --yes to import (or --dry-run to only look)")
-            return 1
-        what = "" if keep else " and replace them in the agents by the gateway entry"
-        if not _confirm(f"import {len(todo)} server(s) into group {group}{what}?"):
-            return 1
-    remove = mcpimport.apply(items, mc, group, local_only=not cfg.local)
-    log(f"imported {len(todo)} server(s) into {mc.path} (group {group})")
-    if keep:
-        return 0
-    mcpimport.remove_from_agents(remove)
-    touched = sorted({f.agent for f in remove if f.removable})
-    if touched:
-        base, env_var = _client_target(cfg)
-        gv = cfg.global_view()
-        for client, where, st in clients.write_user(touched, base, gv.active_groups, env_var, cfg.mcp_server_name):
-            log(f"{client:9} {st:10} {where}")
-    log(f"agents now reach these servers through {cfg.gateway_url}/mcp/{group} (the service must run)")
-    return 0
+    return import_servers(a, _hub)
 
 
 # ------------------------------------------------------------------ hub connect / disconnect
@@ -1433,6 +762,7 @@ def cmd_hub_connect(a) -> int:
     if not cfg.local:
         raise SmsyncError(f"already connected to {cfg.hub_url} (smsync hub disconnect first)")
     url = a.url.rstrip("/")
+    coordination.check_target("connect", url)
     info = Hub(url, Credentials(), insecure=a.insecure).public_config()
     log(f"hub {url} ({info.get('name', 'mcphub')} {info.get('version', '?')})")
     creds = resolve_credentials()
@@ -1442,15 +772,15 @@ def cmd_hub_connect(a) -> int:
         username = a.username or input("MCPHub username: ").strip()
         password = sys.stdin.readline().rstrip("\n") if a.password_stdin else getpass.getpass("MCPHub password: ")
         login = Hub(url, Credentials(username=username, password=password), insecure=a.insecure)
-        login.login(username, password)
-        token = _create_sync_key(login, url, a.insecure, username)
-        hub = Hub(url, Credentials(api_key=token), insecure=a.insecure)
+        hub = login
     local = LocalHub(cfg.store_dir, cfg.exclude_files)
     plan = hubconnect.plan_connect(local, hub, set(a.share or []), set(a.keep_local or []), a.share_all)
     lines = hubconnect.describe_connect(plan)
     print("\n".join(lines) if lines else "  nothing local to move (empty groups)")
     interactive = sys.stdin.isatty() and not a.password_stdin
     for c in plan.conflicts:
+        if a.dry_run and not a.prefer:
+            continue
         if a.prefer:
             c.choice = a.prefer
         elif interactive:
@@ -1475,63 +805,75 @@ def cmd_hub_connect(a) -> int:
             return 1
         if not _confirm(f"connect to {url} and move the items above?"):
             return 1
-    apply_lock = None
-    try:
-        apply_lock = _lock()
-    except SmsyncError:
-        apply_lock = None  # the service runs: it waits for the config switch below
-    hubconnect.apply_connect(plan, local, hub, _store_dir(cfg), History(cfg.store_dir, cfg.history))
-    reg = local.registry_path
-    if reg.exists():
-        reg.rename(reg.with_name(f"local-registry.connected-{time.strftime('%Y%m%d-%H%M%S')}.json"))
-    tomledit.set_scalar(cfg.path, "hub_url", url)
-    tomledit.set_scalar(cfg.path, "backend", "hub")
-    if a.insecure:
-        tomledit.set_scalar(cfg.path, "insecure_tls", True)
+    prepared = hubconnect.preflight_connect(plan, hub, _store_dir(cfg))
+    coordination.begin("connect", url)
+    if not creds.api_key or a.username:
+        token = _create_sync_key(login, url, a.insecure, username)
+        hub = Hub(url, Credentials(api_key=token), insecure=a.insecure)
+    hubconnect.apply_connect(plan, local, hub, _store_dir(cfg), History(cfg.store_dir, cfg.history), prepared=prepared)
+    coordination.checkpoint("verified")
+    tomledit.set_scalars(cfg.path, {"hub_url": url, "backend": "hub", "insecure_tls": a.insecure})
+    coordination.finish()
+    key_error = False
     cfg = load_user_config()
     try:
         cmd_key_ensure(argparse.Namespace())
     except SmsyncError as e:
+        key_error = True
         warn(f"MCP key: {e}")
-    if apply_lock is not None:
-        del apply_lock
-        _sync_now(cfg)
+    result = _sync_now(cfg)
     log(f"connected to {url}; the gateway now serves this machine's servers plus the hub's groups")
     log(f"other machines: smsync init --hub {url} && smsync login && smsync sync")
-    return 0
+    return 2 if key_error else result
 
 
 def cmd_hub_disconnect(a) -> int:
     cfg = load_user_config()
     _need_hub(cfg, "disconnect")
+    coordination.check_target("disconnect", cfg.hub_url)
     hub = _hub(cfg)
-    views = _views(cfg)
+    views = _views(cfg, strict=True)
     groups = wanted_groups(views)
+    if not groups:
+        raise SmsyncError("no subscribed groups; check the views before disconnect")
     log(f"copy groups {groups}, their skills' membership and MCP servers from {cfg.hub_url} to this machine")
+    local = LocalHub(cfg.store_dir, cfg.exclude_files)
+    if a.dry_run:
+        counts = hubconnect.disconnect(hub, local, groups, _store_dir(cfg), dry_run=True)
+        log(f"dry run: {counts}; nothing changed")
+        return 0
     if not a.yes:
         if not sys.stdin.isatty():
             log("pass --yes to disconnect")
             return 1
         if not _confirm("switch this machine to local mode? (the hub itself is not changed)"):
             return 1
-    local = LocalHub(cfg.store_dir, cfg.exclude_files)
-    counts = hubconnect.disconnect(hub, local, groups, _store_dir(cfg))
-    if a.revoke:
-        creds = load_credentials_file()
-        for kid in (creds.get("mcp_key_id"), creds.get("api_key_id")):
-            if kid:
-                try:
-                    hub.delete_key(kid)
-                except HubError as e:
-                    warn(f"could not delete hub key {kid}: {e}")
-        save_credentials_file({})
-        env_file().unlink(missing_ok=True)
+    counts = hubconnect.disconnect(hub, local, groups, _store_dir(cfg), migration_url=cfg.hub_url)
+    coordination.checkpoint("verified")
     tomledit.set_scalar(cfg.path, "backend", "local")
+    coordination.finish()
+    result = _revoke_hub_keys(hub) if a.revoke else 0
     log(
         f"local mode: {counts['groups']} group(s), {counts['skills']} skill(s), {counts['servers']} server(s) copied; "
         f"hub_url stays in {cfg.path} (`smsync hub connect` again later)"
     )
     log("point the agents at the local gateway: smsync clients write --user (and --project for projects)")
+    return result
+
+
+def _revoke_hub_keys(hub: Hub) -> int:
+    creds = load_credentials_file()
+    for field in ("mcp_key_id", "api_key_id"):
+        if not creds.get(field):
+            continue
+        try:
+            hub.delete_key(creds[field])
+        except HubError as e:
+            if e.status != 404:
+                warn(f"could not revoke {field}: {e}; check the keys on the Hub")
+                return 2
+    save_credentials_file({k: v for k, v in creds.items() if k == "local_token"})
+    env_file().unlink(missing_ok=True)
     return 0
 
 
@@ -1847,6 +1189,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = hp.add_parser("disconnect", help="copy what this machine uses from the hub and switch to local mode")
     p.add_argument("--revoke", action="store_true", help="also delete this machine's keys on the hub")
     p.add_argument("--yes", "-y", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
     p.set_defaults(fn=cmd_hub_disconnect)
 
     p = sub.add_parser("history", help="version history of the skills in the store")
@@ -1872,9 +1215,52 @@ def main(argv: list[str] | None = None) -> int:
     a = build_parser().parse_args(argv)
     set_verbose(a.verbose)
     try:
-        return a.fn(a) or 0
+        if a.fn is cmd_daemon:
+            with coordination.exclusive("daemon.lock"):
+                return a.fn(a)
+        reads = (
+            cmd_status,
+            cmd_doctor,
+            cmd_agents,
+            cmd_env,
+            cmd_skill_list,
+            cmd_skill_check,
+            cmd_history,
+            cmd_group_list,
+            cmd_project_list,
+            cmd_mcp_list,
+            cmd_mcp_tools,
+            cmd_mcp_serve,
+            cmd_service,
+        )
+        if a.fn in reads or getattr(a, "dry_run", False):
+            return a.fn(a) or 0
+        with coordination.exclusive():
+            if a.fn in (cmd_hub_connect, cmd_hub_disconnect):
+                # A crash between the atomic config replace and removing the journal.
+                rec = coordination.pending()
+                if rec.get("step") == "verified":
+                    cfg = load_user_config()
+                    direction = "connect" if a.fn is cmd_hub_connect else "disconnect"
+                    coordination.check_target(direction, getattr(a, "url", cfg.hub_url))
+                    if (direction == "disconnect") == cfg.local:
+                        coordination.check_target(direction, cfg.hub_url)
+                        coordination.finish()
+                        log("migration already verified; cleared journal")
+                        if not cfg.local:
+                            cmd_key_ensure(a)
+                            return _sync_now(cfg)
+                        if a.revoke:
+                            return _revoke_hub_keys(Hub(cfg.hub_url, resolve_credentials(), insecure=cfg.insecure_tls))
+                        return 0
+            else:
+                coordination.check_ready()
+            return a.fn(a) or 0
     except SmsyncError as e:
         print(f"smsync: error: {e}", file=sys.stderr)
         return 1
+    except OSError as e:
+        warn(f"operation failed: {e}")
+        return 2
     except KeyboardInterrupt:
         return 130

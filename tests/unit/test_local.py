@@ -56,7 +56,46 @@ class LocalBase(unittest.TestCase):
         return sorted(g["name"] for g in self.hub.list_groups() if g["id"] in sk["groupIds"])
 
 
+class BackendContractTests(LocalBase):
+    def test_upload_publish_replace_and_remove(self):
+        from fakehub import FakeHub
+
+        from smsync.hub import VersionConflict, file_digests
+        from smsync.transfer import digests
+
+        for backend in (self.hub, FakeHub()):
+            with self.subTest(backend=type(backend).__name__):
+                group = backend.create_group("contract")
+                first = backend.upload_skill("demo", {"SKILL.md": b"old", "gone": b"remove"})
+                pub = backend.set_publication(first, groupIds=[group["id"]], enabled=True)
+                files = {"SKILL.md": b"new", "docs/intro": b"hello"}
+                after = backend.upload_skill("demo", files, expected_version=pub["version"])
+                self.assertEqual(after["id"], first["id"])
+                self.assertEqual(after["groupIds"], [group["id"]])
+                self.assertEqual(file_digests(after), digests(files))
+                self.assertEqual(backend.get_file(after["id"], "docs/intro"), b"hello")
+                with self.assertRaises(VersionConflict):
+                    backend.upload_skill("demo", {"SKILL.md": b"stale"}, expected_version=pub["version"])
+                self.assertEqual(file_digests(backend.list_skills()[0]), digests(files))
+                backend.delete_skill(first["id"])
+                self.assertFalse(backend.list_skills())
+
+
 class LocalSyncTests(LocalBase):
+    def test_preview_is_read_only_while_editor_replaces_skill(self):
+        self.m.write("alpha")
+        self.m.sync()
+        registry = self.hub.registry_path.read_bytes()
+        md = self.m.store / "alpha/SKILL.md"
+        md.rename(md.with_suffix(".tmp"))
+        self.m.sync(dry=True)
+        self.assertEqual(self.hub.registry_path.read_bytes(), registry)
+        md.with_suffix(".tmp").rename(md)
+        self.hub.reload()
+        self.m.sync()
+        self.assertTrue(md.exists())
+        self.assertEqual(self.groups_of("alpha"), ["common"])
+
     def test_new_skill_is_published_to_the_primary_group(self):
         self.m.write("alpha", extra={"scripts/run.sh": "#!/bin/sh\necho hi\n"})
         acts = self.m.sync()
@@ -167,6 +206,28 @@ class TomlEditTests(unittest.TestCase):
 
 
 class ImportTests(LocalBase):
+    def test_import_preserves_files_omitted_from_sync(self):
+        self.m.exclude_files = ["*.tmp"]
+        write_skill(self.claude, "alpha", extra={"private.tmp": "local only"})
+        self.run_import()
+        self.assertFalse((self.view.dir / "alpha/private.tmp").exists())
+        self.assertTrue(any(p.read_bytes() == b"local only" for p in (self.root / "data/backups").rglob("private.tmp")))
+
+    def test_import_saves_store_even_without_git(self):
+        self.hist = History(self.m.store, False)
+        write_skill(self.m.store, "alpha", "before")
+        write_skill(self.claude, "alpha", "after")
+        self.run_import("claude")
+        self.assertTrue(any("before" in p.read_text() for p in (self.root / "data/backups").rglob("SKILL.md")))
+
+    def test_import_rechecks_source_before_removing_it(self):
+        write_skill(self.claude, "alpha")
+        items = scan(self.view, self.m.store, self.m.exclude_files, [])
+        write_skill(self.claude, "alpha", "new edit")
+        with self.assertRaisesRegex(SmsyncError, "changed"):
+            apply(items, self.view, self.m.store, self.m.exclude_files, self.hist)
+        self.assertIn("new edit", (self.claude / "alpha/SKILL.md").read_text())
+
     def setUp(self):
         super().setUp()
         self.home = self.root / "home"
@@ -270,6 +331,121 @@ class SourcesTests(unittest.TestCase):
 
 
 class LocalCliTests(LocalBase):
+    def test_interrupted_connect_blocks_writes_and_resumes(self):
+        from fakehub import FakeHub
+
+        hub = FakeHub()
+        hub.public_config = lambda: {}
+        self.run_cli(["init"])
+        cfg = load_user_config()
+        write_skill(cfg.global_view().dir, "alpha")
+        self.run_cli(["sync"])
+        args = ["hub", "connect", "https://example.invalid", "--yes"]
+        with mock.patch("smsync.cli.Hub", return_value=hub), mock.patch.dict(os.environ, {"SMSYNC_API_KEY": "test"}):
+            with mock.patch.object(hub, "set_publication", side_effect=SmsyncError("interrupted")):
+                self.assertNotEqual(self.run_cli(args)[0], 0)
+            self.assertTrue(load_user_config().local)
+            self.assertIn("connect", self.run_cli(["status", "--json"])[1])
+            self.assertNotEqual(self.run_cli(["sync"])[0], 0)
+            self.assertEqual(self.run_cli(args)[0], 0)
+            self.assertFalse(load_user_config().local)
+            self.assertEqual(len(hub.skills), 1)
+            self.assertEqual(hub.by_name("alpha")["groupIds"], [hub.groups_by_name()["common"]["id"]])
+            self.assertIsNone(json.loads(self.run_cli(["status", "--json"])[1])["migration"])
+            self.assertEqual(self.run_cli(["hub", "disconnect", "--dry-run"])[0], 0)
+            self.assertFalse(load_user_config().local)
+            with mock.patch("smsync.tomledit.set_scalar", side_effect=OSError("interrupted")):
+                self.assertEqual(self.run_cli(["hub", "disconnect", "--yes"])[0], 2)
+            self.assertFalse(load_user_config().local)
+            self.assertIn("disconnect", self.run_cli(["status", "--json"])[1])
+            self.assertEqual(self.run_cli(["hub", "disconnect", "--yes"])[0], 0)
+            self.assertTrue(load_user_config().local)
+
+    def test_migration_after_config_replace_resumes_only_on_same_hub(self):
+        from fakehub import FakeHub
+
+        hub = FakeHub()
+        hub.public_config = lambda: {}
+        self.run_cli(["init"])
+        args = ["hub", "connect", "https://example.invalid", "--yes"]
+        with mock.patch("smsync.cli.Hub", return_value=hub), mock.patch.dict(os.environ, {"SMSYNC_API_KEY": "test"}):
+            with mock.patch("smsync.coordination.finish", side_effect=OSError("crash")):
+                self.assertEqual(self.run_cli(args)[0], 2)
+            self.assertFalse(load_user_config().local)
+            self.assertNotEqual(self.run_cli(["hub", "connect", "https://different.invalid", "--yes"])[0], 0)
+            self.assertEqual(self.run_cli(args)[0], 0)
+            self.assertIsNone(json.loads(self.run_cli(["status", "--json"])[1])["migration"])
+
+    def test_daemon_reloads_foreground_state_between_cycles(self):
+        self.run_cli(["init"])
+        cfg = load_user_config()
+        calls = []
+
+        def between_cycles(_):
+            calls.append(True)
+            if len(calls) == 1:
+                write_skill(cfg.global_view().dir, "extra")
+                self.assertEqual(self.run_cli(["sync"])[0], 0)
+                self.assertEqual(self.run_cli(["group", "create", "new"])[0], 0)
+                return
+            raise KeyboardInterrupt
+
+        with (
+            mock.patch("smsync.cli_runtime.time.sleep", side_effect=between_cycles),
+            mock.patch("smsync.cli_runtime._GatewayRunner.apply"),
+        ):
+            rc, _, err = self.run_cli(["daemon"])
+        self.assertEqual(rc, 130)
+        self.assertNotIn("cycle failed", err)
+        self.assertNotIn("cycle crashed", err)
+        self.assertEqual(len(calls), 2)
+        self.assertIsNotNone(McpConfig().group("new"))
+        self.assertEqual(json.loads(self.run_cli(["status", "--json"])[1])["store"]["skills"], 1)
+        self.assertTrue((cfg.store_dir / "extra/SKILL.md").is_file())
+
+    def test_writer_lock_keeps_migration_and_commands_serial(self):
+        import fcntl
+
+        self.run_cli(["init"])
+        path = self.root / "data/lock"
+        path.parent.mkdir(exist_ok=True)
+        with path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            rc, _, _ = self.run_cli(["group", "create", "other"])
+            self.assertNotEqual(rc, 0)
+            self.assertIsNone(McpConfig().group("other"))
+            self.assertEqual(self.run_cli(["status", "--json"])[0], 0)
+
+    def test_mcp_import_routes_target_before_removing_original(self):
+        self.run_cli(["init"])
+        self.run_cli(["group", "create", "work"])
+        root = self.root / "kimi"
+        root.mkdir()
+        path = root / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {"demo": {"command": "demo"}}}))
+        with mock.patch.dict(os.environ, {"KIMI_CODE_HOME": str(root)}):
+            args = ["import", "mcp", "--clients", "kimi", "--group", "work", "--yes"]
+            with mock.patch("smsync.clients.write_user", side_effect=SmsyncError("offline")):
+                self.assertNotEqual(self.run_cli(args)[0], 0)
+            self.assertIn("demo", json.loads(path.read_text())["mcpServers"])
+            self.assertEqual(self.run_cli(args)[0], 0)
+        self.assertIn("/mcp/work", path.read_text())
+        self.assertNotIn("demo", json.loads(path.read_text())["mcpServers"])
+
+    def test_connect_preview_cannot_create_a_key(self):
+        self.run_cli(["init"])
+        with (
+            mock.patch("smsync.cli.Hub") as hub,
+            mock.patch("smsync.cli.resolve_credentials") as creds,
+            mock.patch("sys.stdin", StringIO("test\\n")),
+        ):
+            creds.return_value.api_key = None
+            rc, _, _ = self.run_cli(
+                ["hub", "connect", "https://example.invalid", "--username", "test", "--password-stdin", "--dry-run"]
+            )
+            hub.return_value.create_key.assert_not_called()
+            self.assertEqual(rc, 0)
+
     def run_cli(self, argv):
         out, err = StringIO(), StringIO()
         with redirect_stdout(out), redirect_stderr(err):
@@ -338,10 +514,14 @@ class LocalCliTests(LocalBase):
             store_md.write_text("---\nname: demo\ndescription: d\n---\nmine\n")
             upstream.update(v="v3", commit="c" * 40)
             rc, out, err = self.run_cli(["skill", "update", "demo"])
+            self.assertEqual(rc, 3)
             self.assertIn("not overwriting", err)
             self.assertIn("mine", store_md.read_text())
             self.assertEqual(self.run_cli(["skill", "update", "demo", "--force"])[0], 0)
             self.assertIn("v3", store_md.read_text())
+            self.assertTrue(
+                any("mine" in p.read_text() for p in (self.root / "data/backups").glob("*-update/demo/SKILL.md"))
+            )
             self.assertIn("mine", History(cfg.store_dir).git("log", "-p", "--", "demo/").stdout)
 
     def test_hub_only_commands_explain_local_mode(self):
@@ -356,6 +536,95 @@ if __name__ == "__main__":
 
 
 class HubConnectTests(LocalBase):
+    def test_connect_checks_publication_before_removing_shared_servers(self):
+        with (
+            mock.patch.object(self.fake, "set_publication", return_value={}),
+            self.assertRaisesRegex(SmsyncError, "verification"),
+        ):
+            self.apply(self.plan())
+        self.assertIn("web", McpConfig(self.mcp.path).servers)
+
+    def test_disconnect_respects_excludes_and_preserves_local_only_files(self):
+        from smsync.hubconnect import disconnect
+        from smsync.localfs import SkillDir
+
+        path = self.m.store / "alpha/private.tmp"
+        path.write_bytes(b"local only")
+        self.fake.put_skill("alpha", {"SKILL.md": b"updated", "private.tmp": b"remote"}, [self.hcommon["id"]])
+        disconnect(self.fake, self.hub, ["common"], SkillDir(self.m.store, ["*.tmp"]))
+        self.assertEqual(path.read_bytes(), b"local only")
+
+    def test_disconnect_detects_membership_change_during_read(self):
+        from smsync.hubconnect import disconnect
+        from smsync.localfs import SkillDir
+
+        store = SkillDir(self.m.store, [])
+        before = store.scan("alpha")
+        self.fake.put_skill("alpha", {"SKILL.md": b"updated"}, [self.hcommon["id"]])
+        get_file = self.fake.get_file
+
+        def changed(sid, path):
+            self.fake.skills[sid]["groupIds"] = []
+            return get_file(sid, path)
+
+        with (
+            mock.patch.object(self.fake, "get_file", side_effect=changed),
+            self.assertRaisesRegex(SmsyncError, "changed"),
+        ):
+            disconnect(self.fake, self.hub, ["common"], store)
+        self.assertEqual(store.scan("alpha"), before)
+
+    def test_disconnect_stops_before_writing_if_later_file_is_missing(self):
+        from smsync.hubconnect import disconnect
+        from smsync.localfs import SkillDir
+
+        store = SkillDir(self.m.store, [])
+        original = store.scan("alpha")
+        self.fake.put_skill("alpha", {"SKILL.md": b"updated"}, [self.hcommon["id"]])
+        self.fake.put_skill("beta", {"SKILL.md": b"updated", "bin": b"\0"}, [self.hcommon["id"]])
+        with self.assertRaisesRegex(SmsyncError, "incomplete backup"):
+            disconnect(self.fake, self.hub, ["common"], store, migration_url="test")
+        self.assertEqual(store.scan("alpha"), original)
+        self.assertFalse((self.root / "data/state/migration.json").exists())
+
+    def test_connect_rechecks_new_remote_copy_after_preview(self):
+        plan = self.plan()
+        sk = self.fake.put_skill("alpha", {"SKILL.md": b"created elsewhere"}, [self.hcommon["id"]])
+        with self.assertRaisesRegex(SmsyncError, "changed"):
+            self.apply(plan)
+        self.assertEqual(self.fake.content[sk["id"]]["SKILL.md"], b"created elsewhere")
+
+    def test_prefer_local_requires_complete_remote_backup(self):
+        self.fake.put_skill("alpha", {"SKILL.md": b"remote", "bin": b"\0"}, [self.hcommon["id"]])
+        p = self.plan()
+        p.conflicts[0].choice = "local"
+        with self.assertRaisesRegex(SmsyncError, "incomplete backup"):
+            self.apply(p)
+        self.assertIn("bin", self.fake.content[self.fake.by_name("alpha")["id"]])
+
+    def test_skip_survives_backend_switch_and_restart(self):
+        self.fake.put_skill("alpha", {"SKILL.md": b"remote"}, [self.hcommon["id"]])
+        p = self.plan()
+        p.conflicts[0].choice = "skip"
+        self.apply(p)
+        self.m.state = self.root / "data"
+        self.m.hub = self.fake
+        for _ in range(2):
+            self.m.sync()
+            self.assertIn("v1", self.m.read("alpha"))
+        self.m.sync(resume={"alpha"})
+        self.assertEqual(self.m.read("alpha"), "remote")
+
+    def test_disconnect_fetches_new_and_stale_skills(self):
+        from smsync.hubconnect import disconnect
+        from smsync.localfs import SkillDir
+
+        for name in ("alpha", "new"):
+            self.fake.put_skill(name, {"SKILL.md": b"updated"}, [self.hcommon["id"]])
+        disconnect(self.fake, self.hub, ["common"], SkillDir(self.m.store, []))
+        for name in ("alpha", "new"):
+            self.assertEqual((self.m.store / name / "SKILL.md").read_bytes(), b"updated")
+
     """local mode -> FakeHub and back."""
 
     def setUp(self):

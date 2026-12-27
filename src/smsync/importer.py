@@ -20,17 +20,16 @@ Sources recorded by the skills.sh CLI (``npx skills``) lock files are carried ov
 from __future__ import annotations
 
 import os
-import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import agents
+from . import agents, transfer
 from .config import View
 from .history import History
 from .localfs import SkillDir, frontmatter_name, valid_name
 from .sources import Sources, digests, from_skills_cli_lock, skills_cli_locks
-from .util import data_dir, digest_map, log, warn
+from .util import SmsyncError, digest_map, log, warn
 
 
 def _agents_skills() -> Path:
@@ -128,8 +127,9 @@ def scan(view: View, store_dir: Path, exclude_files: list[str], extra: list[Path
             continue
         rels = vd.files(name)
         add(name, Copy("view", p, vd.read_all(name, rels), _mtime(p, rels), "view"))
+    store_names = set(store.names())
     for name in list(items):
-        if name in store.names():
+        if name in store_names:
             rels = store.files(name)
             items[name].copies.insert(
                 0, Copy("store", store.path(name), store.read_all(name, rels), _mtime(store.path(name), rels), "store")
@@ -216,8 +216,7 @@ def apply(
     """Carry out the plan. Returns the number of skills imported."""
     store = SkillDir(store_dir, exclude_files)
     vd = SkillDir(view.dir, exclude_files)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    backup_root = data_dir() / "backups" / f"{stamp}-import"
+    backup_root = transfer.backup_dir("import")
     lock_info = from_skills_cli_lock(skills_cli_locks())
     n = 0
     for name in sorted(items):
@@ -225,6 +224,18 @@ def apply(
         if it.skip or it.chosen is None or all(c.kind == "store" for c in it.copies):
             continue
         chosen = it.chosen
+        for i, c in enumerate(it.copies):
+            if SkillDir(c.path.parent, exclude_files).read_all(name) != c.files:
+                raise SmsyncError(f"{c.path} changed after scanning; preview again")
+            if (c.kind == "agent" and c.path.is_symlink()) or (c.kind != "agent" and c.digest != chosen.digest):
+                transfer.backup(backup_root / f"{i}-{c.kind}" / name, c.files)
+        for kind, dest in (("store", store), ("view", vd)):
+            if (
+                not any(c.kind == kind for c in it.copies)
+                and dest.path(name).exists()
+                and (kind == "store" or not dest.path(name).is_symlink())
+            ):
+                raise SmsyncError(f"{dest.path(name)} changed after scanning; preview again")
         # 1. every version that is not kept goes to the history (and to the backups below)
         for dg, group in it.variants().items():
             if dg != chosen.digest:
@@ -244,18 +255,15 @@ def apply(
             if not (vp.is_dir() and vd.read_all(name) == chosen.files):
                 vd.write_skill(name, chosen.files)
         # 3. originals: back up, then link to the view or remove
-        for c in it.copies:
+        for i, c in enumerate(it.copies):
             if c.kind != "agent":
                 continue
-            dst = backup_root / c.label.strip("~/").replace("/", "_") / name
-            for rel, data in c.files.items():
-                f = dst / rel
-                f.parent.mkdir(parents=True, exist_ok=True)
-                f.write_bytes(data)
+            if SkillDir(c.path.parent, exclude_files).read_all(name) != c.files:
+                raise SmsyncError(f"{c.path} changed during import; original kept")
             if c.path.is_symlink():
                 c.path.unlink()
             else:
-                shutil.rmtree(c.path)
+                transfer.archive(c.path, backup_root / f"{i}-original" / name)
             if c.reads_view:
                 log(f"  {name}: removed {_short(c.path)} ({c.label} reads {_short(view.dir)})")
             else:

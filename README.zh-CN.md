@@ -147,6 +147,9 @@ server 存在 `~/.config/smsync/mcp.json`（权限 600，格式与 MCPHub 一致
 默认不需要 token（`[mcp]` 下设 `local_token = true` 可开启）。端口用 `port = ...` 修改；端口被占用时直接报错，不会自动换端口。
 不想依赖后台服务的 Agent 可以用 `smsync mcp serve 分组`（stdio）。
 
+用 `smsync mcp tools 分组` 检查工具。两个工具对外同名时，网关会隐藏冲突项并拒绝调用。可重命名其中一个服务或收窄工具列表。
+`curl http://127.0.0.1:27027/healthz` 显示调用、错误和活跃请求数。修改过端口时使用实际端口。
+
 ### 多台电脑：连接 MCPHub
 
 ```bash
@@ -155,13 +158,18 @@ smsync hub connect https://mcphub.example.com             # 只问一次密码
 ```
 
 `hub connect` 会登录（创建本机专用 key，不保存密码）、在 Hub 上创建分组、上传 skill（Hub 上已有不同版本时询问，或用
-`--prefer local|hub`，落选的版本会备份），并询问哪些 MCP server 要共享。默认 HTTP server 共享、stdio server 留在本机
+`--prefer local|hub`，落选的版本会备份），并列出将要共享的 MCP server。默认 HTTP server 共享、stdio server 留在本机
 （`--share NAME`、`--keep-local NAME`、`--share-all`）。之后网关进入**混合模式**：同一个 `smsync` 条目里既有分组在 Hub 上的
 server，也有留在本机的 server。Hub 上的 skill 修改也有版本历史（`smsync history NAME --hub`、`smsync restore NAME REV --hub`）。
 
 其他电脑：`smsync init --hub URL && smsync login && smsync sync`。
 
-`smsync hub disconnect [--revoke]` 把本机用到的分组、skill 和 server 复制回本地模式。
+连接预演可能登录 Hub 读取清单，但不会创建机器密钥。交互时跳过的冲突会持续暂停，重启后仍然有效。先对比两份文件，再用
+`smsync sync --dry-run --resume NAME` 确认方向。首次同步时 Hub 版本可能替换本地版本。
+
+先用 `smsync hub disconnect --dry-run` 检查分组、服务配置和文件，再用 `smsync hub disconnect --yes` 复制到本地并切换模式。
+加 `--revoke` 会在切换成功后撤销本机的 Hub 密钥。迁移中断时用 `smsync status --json` 查看进度，再用相同地址和选项重跑原命令。
+详见[迁移和恢复](docs/sync-safety.zh-CN.md#后端迁移中断)。
 
 如果希望 Agent 直接连 Hub、不经过本地网关：在 `[mcp]` 下设 `gateway = false`，再执行
 `smsync key ensure`（分组级 key 写入 `~/.config/smsync/env`）、`echo 'eval "$(smsync env)"' >> ~/.bashrc`、`smsync clients write --user`。

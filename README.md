@@ -200,6 +200,10 @@ headers, and needs no token unless you set `local_token = true` under `[mcp]`. C
 with `port = ...`; SMsync refuses to start on a busy port rather than picking another one.
 Agents that should not depend on the service can use `smsync mcp serve GROUP` (stdio) instead.
 
+Check a group with `smsync mcp tools GROUP`. A duplicate exposed name is omitted and calls to it
+fail. Rename one server or narrow its tool list. `curl http://127.0.0.1:27027/healthz` reports
+aggregate call, error and activity counts. Use the configured port if it differs.
+
 ### Several machines: connect an MCPHub
 
 ```bash
@@ -209,7 +213,7 @@ smsync hub connect https://mcphub.example.com             # asks for the passwor
 
 `hub connect` logs in (a per-machine key; the password is not stored), creates your groups on the
 hub, uploads your skills (where the hub already has a different version it asks, or use
-`--prefer local|hub`; the losing copy is backed up), and asks which MCP servers to share. By default
+`--prefer local|hub`; the losing copy is backed up), and shows which MCP servers will be shared. By default
 HTTP servers are shared and stdio servers stay on this machine (`--share NAME`, `--keep-local
 NAME`, `--share-all`). Afterwards the gateway is **hybrid**: each group's hub servers plus the ones
 kept local, behind the same `smsync` entry. Skill edits keep a revision history on the hub too
@@ -217,8 +221,15 @@ kept local, behind the same `smsync` entry. Skill edits keep a revision history 
 
 On the next machine: `smsync init --hub URL && smsync login && smsync sync`.
 
-`smsync hub disconnect [--revoke]` copies the groups, skills and servers this machine uses back
-to local mode.
+Previewing a connection may authenticate to read the Hub. It creates no machine key.
+When you skip a conflict, the skill stays paused across restarts. Check both copies before
+`smsync sync --dry-run --resume NAME`. First contact can replace the local copy with the Hub copy.
+
+Run `smsync hub disconnect --dry-run` to check group membership, server settings and skill files.
+Use `smsync hub disconnect --yes` to copy them back and switch to local mode. Add `--revoke`
+to remove this machine's Hub keys after switching. After an interruption, check
+`smsync status --json` and repeat the original command with the same Hub and options.
+See [operations and recovery](docs/operations.md) for lock, backup and retry details.
 
 ### MCP access through the hub (without the local gateway)
 
@@ -416,7 +427,7 @@ Credentials live in `~/.config/smsync/credentials.json` (mode 600). Environment 
 | `mcp list/add/remove/tools`, `mcp serve GROUP` | MCP servers behind the gateway; stdio gateway |
 | `agents [--detect]` | supported agents, their skill dirs and MCP files; which are installed here |
 | `clients write [--project] [--user] [--clients ...] [--dry-run] [--yes]` | write MCP client configs (asks first) |
-| `hub connect URL`, `hub disconnect [--revoke]` | move to an MCPHub (several machines) and back |
+| `hub connect URL`, `hub disconnect [--dry-run] [--revoke]` | move to an MCPHub (several machines) and back |
 | `login`, `logout`, `key ensure`, `env` | hub key for this machine; group-scoped MCP key for clients |
 | `history [NAME] [-p] [-n N] [--hub]`, `restore NAME REV [--hub]` | version history, roll a skill back |
 | `status [--json]`, `doctor` | inspect and diagnose |

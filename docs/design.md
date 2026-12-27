@@ -21,15 +21,30 @@ The backend is `hub` when `hub_url` is set, else `local` (`backend = ...` overri
 `smsync hub connect` plans and applies the move (`hubconnect.py`): create the groups, upload or
 adopt skills (a differing hub copy needs a choice; the loser is backed up and, for the hub's
 version, recorded in history), merge publication groups, create the shared MCP servers on the hub
-and bind them, mark the rest `smsync.localOnly`. The local registry is renamed, not deleted.
+and bind them, mark the rest `smsync.localOnly`. The local registry stays in place until disconnect rebuilds it.
 `smsync hub disconnect` copies groups, instructions, server configs (owners/admins get them in
-full) and membership back.
+full), membership and missing or stale skill files back. It backs up the old registry before replacement.
+
+### Commands and recovery
+
+`cli.py` owns argument parsing, backend selection and command dispatch. `cli_agents.py` installs
+client entries. `cli_mcp.py` manages local servers and imports. `cli_skills.py` handles sources
+and view visibility. `cli_runtime.py` builds views and runs the daemon. `coordination.py` owns
+the process locks and the migration journal. `transfer.py` verifies downloaded bytes, writes
+exclusive backups and archives full directories, including files excluded from sync.
+
+The daemon keeps a singleton lock and takes the shared writer lock for each cycle. It reloads
+durable state between cycles and retains in-memory debounce information. Reads and previews
+can see a changing system. Migration retries compute a fresh plan for the same Hub and
+direction. The journal stores progress and file hashes for an interrupted disconnect. Backend
+settings change in one atomic TOML replacement after verification. Hub writes already made
+may survive a failure. See [operations](operations.md) for recovery steps.
 
 See [local-first-design.zh-CN.md](local-first-design.zh-CN.md) for the decision log.
 
 ## MCP gateway
 
-The service runs `gateway.py` at `http://127.0.0.1:<port>/mcp/<group>` (port 27027 by default,
+The service runs `gateway_transport.py` at `http://127.0.0.1:<port>/mcp/<group>` (port 27027 by default,
 unassigned by IANA; a busy port is an error, not a silent switch). It speaks Streamable HTTP
 (JSON responses) to agents, and to upstreams:
 
@@ -38,8 +53,11 @@ unassigned by IANA; a busy port is an error, not a silent switch). It speaks Str
   `roots/list` are answered;
 - HTTP servers get JSON or SSE handling, session ids, and re-initialization on 404.
 
-Tools are `<server>-<tool>` (MCPHub's separator) and routed by the longest matching server
-prefix; a group's tool whitelist is honoured. In hub mode the gateway is hybrid: the group's hub
+`upstreams.py` owns the processes, request lifetimes and HTTP sessions. `gateway.py` applies
+each group's tool list and builds routes using complete exposed names such as `<server>-<tool>`.
+Duplicate names are omitted and calls to those names return errors. Up to eight discovery
+workers share in-flight requests. After ten seconds the gateway returns available results and
+reports unfinished upstreams. A subsequent request can reuse their results. In hub mode the gateway is hybrid: the group's hub
 route is one more upstream (names unprefixed), plus local-only servers. Security: loopback bind,
 `Host` and `Origin` checks against DNS rebinding, optional bearer token (`local_token`). Each
 agent gets one entry without a key; `smsync mcp serve GROUP` is the stdio fallback.

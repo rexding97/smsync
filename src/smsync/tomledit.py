@@ -85,9 +85,19 @@ def set_list(path: Path, table: str | None, key: str, values: list[str]) -> None
     atomic_write(path, out.encode("utf-8"))
 
 
-def set_scalar(path: Path, key: str, value: str | None) -> None:
-    """Set (or with None comment out) a top-level `key = "value"`, before the first table."""
+def set_scalar(path: Path, key: str, value: str | bool | None) -> None:
+    set_scalars(path, {key: value})
+
+
+def set_scalars(path: Path, values: dict[str, str | bool | None]) -> None:
+    """Validate the complete backend change before replacing the config once."""
     text = path.read_text(encoding="utf-8")
+    for key, value in values.items():
+        text = _edit_scalar(path, text, key, value)
+    atomic_write(path, text.encode("utf-8"))
+
+
+def _edit_scalar(path: Path, text: str, key: str, value: str | bool | None) -> str:
     lines = text.splitlines(keepends=True)
     key_re = re.compile(rf"^\s*{re.escape(key)}\s*=")
     first_table = next((i for i, ln in enumerate(lines) if _table_of(ln) is not None), len(lines))
@@ -113,7 +123,7 @@ def set_scalar(path: Path, key: str, value: str | None) -> None:
         raise SmsyncError(f"{path}: setting `{key}` would break the file ({e}); change it by hand") from None
     if doc.get(key) != value:
         raise SmsyncError(f"{path}: could not set `{key}`; set it by hand")
-    atomic_write(path, out.encode("utf-8"))
+    return out
 
 
 def get_list(path: Path, table: str | None, key: str) -> list[str]:

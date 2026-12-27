@@ -24,6 +24,7 @@ import os
 import shutil
 from pathlib import Path
 
+from . import transfer
 from .config import View
 from .localfs import SkillDir, interrupted_edit, valid_name
 from .store import Action, Intent, Store
@@ -143,7 +144,9 @@ class ViewSync:
         if self.dry:
             self._log("LINK", name, "-> store (replacing the directory)")
             return
-        shutil.rmtree(self._path(name))
+        transfer.archive(
+            self._path(name), transfer.backup_dir("replaced-view", self.store.backup_root) / self.v.key / name
+        )
         self._link(name)
 
     def _copy(self, name: str, *, into_store: bool) -> bool:
@@ -183,7 +186,12 @@ class ViewSync:
         return name in self.copies or self._store_unavailable(name)
 
     def _store_unavailable(self, name: str) -> bool:
-        return name in self.store.failed or name in self.store.downloads or name in self.store.imports
+        return (
+            name in self.store.skipped
+            or name in self.store.failed
+            or name in self.store.downloads
+            or name in self.store.imports
+        )
 
     def recover_imports(self, resume: set[str]) -> None:
         if self.v.mode != "sync":
@@ -242,7 +250,6 @@ class ViewSync:
                         self._log(
                             "FIRST CONTACT", name, "(differs from the store; store wins, backing up the view copy)"
                         )
-                        self.store.backup("replaced-view", name, self.local.read_all(name), where=self.v.key)
                         self._replace_with_link(name)
                     else:
                         self._log("EDIT", name, "(a real directory replaced the link; it wins)")
@@ -384,7 +391,6 @@ class ViewSync:
                         self._log(
                             "FIRST CONTACT", name, "(differs from the store; store wins, backing up the view copy)"
                         )
-                        self.store.backup("replaced-view", name, self.local.read_all(name), where=self.v.key)
                     self._replace_with_link(name)
                     skills[name] = {}
                 continue
@@ -484,8 +490,9 @@ class ViewSync:
         for name in removals:
             self._log("REMOVE", name, "(no longer in this view's groups)")
             if not self.dry:
-                self.store.backup("removed-view", name, self.local.read_all(name), where=self.v.key)
-                self.local.remove_skill(name)
+                transfer.archive(
+                    self._path(name), transfer.backup_dir("removed-view", self.store.backup_root) / self.v.key / name
+                )
                 skills.pop(name)
             done.append(Action("remove", name, self.label))
         self.save()

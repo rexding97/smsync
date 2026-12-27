@@ -22,15 +22,16 @@ disconnect (hub -> local)
 
 from __future__ import annotations
 
-import time
+from copy import deepcopy
 from dataclasses import dataclass, field
 
+from . import coordination, transfer
 from .history import History
-from .hub import BinaryFile, Hub, file_digests
-from .localfs import SkillDir
+from .hub import Hub, file_digests
+from .localfs import SkillDir, valid_name
 from .localhub import LocalHub
 from .mcpconfig import group_server_names, server_kind
-from .util import data_dir, log, warn
+from .util import SmsyncError, data_dir, log, read_json, write_json
 
 SERVER_KEYS = ("type", "command", "args", "env", "cwd", "url", "headers", "enabled", "timeout")
 
@@ -41,6 +42,7 @@ class SkillStep:
     action: str  # upload | same | conflict
     groups: list[str]  # local group names
     hub: dict | None = None
+    original: dict = field(default_factory=dict)
     choice: str = ""  # for conflicts: local | hub | skip
 
 
@@ -69,22 +71,43 @@ def _secrets(cfg: dict) -> list[str]:
     return [f"env.{k}" for k in (cfg.get("env") or {})] + [f"headers.{k}" for k in (cfg.get("headers") or {})]
 
 
+def _index(items: list[dict]) -> dict[str, dict]:
+    result = {}
+    for item in items:
+        name = item["name"]
+        if name in result:
+            raise SmsyncError(f"{name}: multiple visible copies on Hub")
+        result[name] = item
+    return result
+
+
+def _included(skill: dict, store: SkillDir) -> dict:
+    """Use the same file selection for migrations and regular sync."""
+    return dict(skill, files=[f for f in skill.get("files") or [] if not store.excluded(f["path"])])
+
+
+def _subscriptions(hub: Hub, ids: dict[str, str]) -> dict:
+    skills = _index([s for s in hub.list_skills() if ids.keys() & set(s.get("groupIds") or [])])
+    return {name: (s["id"], sorted(s.get("groupIds") or []), file_digests(s)) for name, s in skills.items()}
+
+
 def plan_connect(local: LocalHub, hub: Hub, share: set[str], keep: set[str], share_all: bool = False) -> ConnectPlan:
     mc = local.mcp
-    hub_groups = {g["name"]: g for g in hub.list_groups()}
+    hub_groups = _index(hub.list_groups())
     local_groups = {g["id"]: g["name"] for g in local.list_groups()}
     create = [n for n in local_groups.values() if n not in hub_groups]
-    hub_skills = {s["name"]: s for s in hub.list_skills()}
+    hub_skills = _index(hub.list_skills())
     steps = []
     for sk in local.list_skills():
         names = [local_groups[g] for g in sk.get("groupIds") or [] if g in local_groups]
         h = hub_skills.get(sk["name"])
         if h is None:
             steps.append(SkillStep(sk["name"], "upload", names))
-        elif file_digests(h) == file_digests(sk):
+        elif file_digests(_included(h, local.store)) == file_digests(sk):
             steps.append(SkillStep(sk["name"], "same", names, h))
         else:
             steps.append(SkillStep(sk["name"], "conflict", names, h))
+        steps[-1].original = file_digests(sk)
     hub_servers = {str(s.get("name")): s for s in hub.list_servers() if isinstance(s, dict)}
     servers = []
     for n, c in sorted(mc.servers.items()):
@@ -126,58 +149,95 @@ def describe_connect(p: ConnectPlan) -> list[str]:
         elif s.on_hub == "same":
             out.append(f"  server   {s.name:28} already on the hub (same settings); bind to {','.join(s.groups)}")
         elif s.on_hub == "different":
-            out.append(f"  server   {s.name:28} a different server with this name is on the hub: the hub's is used")
+            out.append(f"  server   {s.name:28} different settings on Hub; rename or --keep-local")
         else:
             sec = f"; uploads {', '.join(s.secrets)}" if s.secrets else ""
             out.append(f"  server   {s.name:28} create on the hub, bind to {','.join(s.groups) or '-'}{sec}")
     return out
 
 
-def apply_connect(p: ConnectPlan, local: LocalHub, hub: Hub, store: SkillDir, history: History) -> None:
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    backups = data_dir() / "backups" / f"{stamp}-connect"
+def preflight_connect(p: ConnectPlan, hub: Hub, store: SkillDir) -> dict:
+    prepared = {}
+    for server in p.servers:
+        if server.share and server.on_hub == "different":
+            raise SmsyncError(f"{server.name}: different server on Hub; rename or use --keep-local")
+    for s in p.skills:
+        if store.scan(s.name) != s.original:
+            raise SmsyncError(f"{s.name}: changed since preview")
+        if s.action == "conflict" and s.choice in ("local", "hub"):
+            remote = _included(s.hub, store) if s.choice == "hub" else s.hub
+            prepared[s.name] = transfer.complete_files(hub, remote, store.read_all(s.name))
+    # Reading remote files and waiting for the user can take time. In particular,
+    # a new same-name upload would otherwise replace a skill created since preview.
+    current = _index(hub.list_skills())
+    for step in p.skills:
+        before = step.hub or {}
+        after = current.get(step.name, {})
+        if any(
+            before.get(key) != after.get(key) for key in ("id", "version", "enabled", "global", "groupIds")
+        ) or file_digests(before) != file_digests(after):
+            raise SmsyncError(f"{step.name}: Hub copy changed since preview; retry connect")
+    return prepared
+
+
+def apply_connect(
+    p: ConnectPlan, local: LocalHub, hub: Hub, store: SkillDir, history: History, *, prepared: dict | None = None
+) -> None:
+    if prepared is None:
+        prepared = preflight_connect(p, hub, store)
+    backups = transfer.backup_dir("connect")
+    state_path = data_dir() / "state/store.json"
+    state = read_json(state_path, {}) or {}
+    skipped = state.setdefault("skipped", {})
     for g in p.create_groups:
         hub.create_group(g, description="created by smsync hub connect", skills_delivery="off")
         log(f"created group {g} on the hub")
     gid = {g["name"]: g["id"] for g in hub.list_groups()}
+    if any(g["name"] not in gid for g in local.list_groups()):
+        raise SmsyncError("missing group after creation; retry connect")
+    coordination.checkpoint("groups")
+    expected = {}
     for s in p.skills:
-        want = [gid[g] for g in s.groups if g in gid]
+        want = [gid[g] for g in s.groups]
         if s.action == "conflict" and s.choice in ("", "skip"):
-            log(f"{s.name}: skipped (conflict); it stays local-only until resolved")
+            skipped[s.name] = s.hub["id"]
+            state.setdefault("skills", {}).pop(s.name, None)
+            write_json(state_path, state)
+            log(f"{s.name}: skipped; review both versions before sync --resume {s.name}")
             continue
+        if skipped.pop(s.name, None) is not None:
+            write_json(state_path, state)
+        local_files = store.read_all(s.name)
+        if transfer.digests(local_files) != s.original:
+            raise SmsyncError(f"{s.name}: changed since preview")
         if s.action == "conflict" and s.choice == "hub":
-            files, unserved = {}, set()
-            for f in s.hub.get("files") or []:
-                try:
-                    files[f["path"]] = hub.get_file(s.hub["id"], f["path"])
-                except BinaryFile:
-                    unserved.add(f["path"])
-                    warn(f"{s.name}: {f['path']} is binary; the hub cannot serve it, keeping the local copy")
-            history.commit("edit " + s.name)  # the local version is in the history first
-            _backup(backups / "local" / s.name, store.read_all(s.name))
-            store.write_skill(s.name, files, keep=unserved & set(store.files(s.name)))
+            files = prepared[s.name]
+            history.commit("edit " + s.name)
+            transfer.backup(backups / "local" / s.name, local_files)
+            store.write_skill(s.name, files)
             history.commit(f"connect: took the hub's version of {s.name}")
             sk = s.hub
-            log(f"{s.name}: took the hub's version (yours is in history and {backups / 'local'})")
+            log(f"{s.name}: took the hub's version (backup in {backups / 'local'})")
         else:
-            if s.action == "conflict":  # local wins: keep the hub's version in the backups
-                hub_files = {}
-                for f in s.hub.get("files") or []:
-                    try:
-                        hub_files[f["path"]] = hub.get_file(s.hub["id"], f["path"])
-                    except BinaryFile:
-                        pass
-                _backup(backups / "hub" / s.name, hub_files)
-            sk = s.hub if s.action == "same" else hub.upload_skill(s.name, store.read_all(s.name))
+            if s.action == "conflict":
+                transfer.backup(backups / "hub" / s.name, prepared[s.name])
+                local_files.update({p: b for p, b in prepared[s.name].items() if store.excluded(p)})
+            sk = (
+                s.hub
+                if s.action == "same"
+                else hub.upload_skill(s.name, local_files, expected_version=(s.hub or {}).get("version"))
+            )
             log(
                 f"{s.name}: "
                 + {"same": "adopted", "upload": "uploaded", "conflict": "uploaded (hub version backed up)"}[s.action]
             )
         cur = list(sk.get("groupIds") or [])
         merged = cur + [g for g in want if g not in cur]
+        expected[s.name] = (sk["id"], set(merged), store.scan(s.name))
         if merged != cur or not sk.get("enabled"):
             hub.set_publication(sk, groupIds=merged, enabled=True)
-    mc = local.mcp
+    coordination.checkpoint("skills")
+    mc = deepcopy(local.mcp)
     for s in p.servers:
         if not s.share:
             mc.set_local_only(s.name, True)
@@ -188,7 +248,7 @@ def apply_connect(p: ConnectPlan, local: LocalHub, hub: Hub, store: SkillDir, hi
         for g in s.groups:
             grp = next((x for x in hub.list_groups() if x["name"] == g), None)
             if grp is None:
-                continue
+                raise SmsyncError(f"{g}: missing group")
             servers = list(grp.get("servers") or [])
             if s.name not in group_server_names(grp):
                 tools = next(
@@ -202,34 +262,59 @@ def apply_connect(p: ConnectPlan, local: LocalHub, hub: Hub, store: SkillDir, hi
                 servers.append({"name": s.name, "tools": tools, "prompts": "all", "resources": "all"})
                 hub.update_group(grp["id"], servers=servers)
                 log(f"server {s.name}: bound to group {g} on the hub")
-        # the hub serves it now: a local copy would show the same tools twice through the gateway
+    coordination.checkpoint("servers")
+    remote = _index(hub.list_skills())
+    for name, (sid, groups, digests) in expected.items():
+        item = remote.get(name, {})
+        if (
+            item.get("id") != sid
+            or not item.get("enabled")
+            or not groups.issubset(item.get("groupIds", []))
+            or file_digests(_included(item, store)) != digests
+            or store.scan(name) != digests
+        ):
+            raise SmsyncError(f"{name}: Hub verification failed; retry connect")
+    bindings = _index(hub.list_groups())
+    if any(
+        g["name"] not in gid or bindings.get(g["name"], {}).get("id") != gid[g["name"]] for g in local.list_groups()
+    ):
+        raise SmsyncError("group verification failed; retry connect")
+    for s in p.servers:
+        if not s.share:
+            continue
+        remote_cfg = hub.get_server(s.name).get("config") or {}
+        if any(remote_cfg.get(k) != v for k, v in s.cfg.items() if k in SERVER_KEYS) or any(
+            s.name not in group_server_names(bindings[g]) for g in s.groups
+        ):
+            raise SmsyncError(f"{s.name}: server verification failed; retry connect")
         mc.remove_server(s.name)
     mc.save()
-
-
-def _backup(d, files: dict[str, bytes]) -> None:
-    for rel, data in files.items():
-        f = d / rel
-        f.parent.mkdir(parents=True, exist_ok=True)
-        f.write_bytes(data)
+    local.reload()
+    if local.mcp.doc != mc.doc:
+        raise SmsyncError("local MCP configuration verification failed")
 
 
 # ====================================================================== disconnect
-def disconnect(hub: Hub, local: LocalHub, groups: list[str], store: SkillDir) -> dict:
+def disconnect(
+    hub: Hub,
+    local: LocalHub,
+    groups: list[str],
+    store: SkillDir,
+    *,
+    dry_run: bool = False,
+    migration_url: str | None = None,
+) -> dict:
     """Copy the hub state this machine uses into local files. Returns counts for the report."""
-    mc = local.mcp
-    hub_groups = {g["name"]: g for g in hub.list_groups()}
+    mc = deepcopy(local.mcp)
+    hub_groups = _index(hub.list_groups())
     missing = [g for g in groups if g not in hub_groups]
     if missing:
-        warn(f"groups not on the hub, created empty locally: {missing}")
+        raise SmsyncError(f"groups not on the hub: {missing}")
     id_map: dict[str, str] = {}
     servers_added = 0
     for name in groups:
         lg, _ = mc.ensure_group(name, (hub_groups.get(name) or {}).get("description") or "")
-        hg = hub_groups.get(name)
-        if hg is None:
-            id_map[name] = lg["id"]
-            continue
+        hg = hub_groups[name]
         id_map[hg["id"]] = lg["id"]
         if hg.get("instructions"):
             lg["instructions"] = hg["instructions"]
@@ -237,33 +322,78 @@ def disconnect(hub: Hub, local: LocalHub, groups: list[str], store: SkillDir) ->
             sname = entry if isinstance(entry, str) else entry.get("name")
             if not sname:
                 continue
+            cfg = {k: v for k, v in (hub.get_server(sname).get("config") or {}).items() if k in SERVER_KEYS}
+            if server_kind(cfg) == "unknown":
+                raise SmsyncError(f"server {sname}: missing command or url on Hub")
+            if sname in mc.servers and mc.servers[sname] != cfg:
+                raise SmsyncError(f"{sname}: conflicting server settings; rename before disconnect")
             if sname not in mc.servers:
-                try:
-                    cfg = {k: v for k, v in (hub.get_server(sname).get("config") or {}).items() if k in SERVER_KEYS}
-                except Exception as e:
-                    warn(f"server {sname}: cannot read its config from the hub ({e}); add it by hand")
-                    continue
-                if server_kind(cfg) == "unknown":
-                    warn(f"server {sname}: the hub returned no command or url (not its owner?); add it by hand")
-                    continue
-                mc.servers[sname] = cfg
+                mc.add_server(sname, cfg)
                 servers_added += 1
             if sname not in group_server_names(lg):
                 tools = "all" if isinstance(entry, str) else entry.get("tools", "all")
                 lg.setdefault("servers", []).append({"name": sname, "tools": tools})
     doc = mc.doc.get("smsync") or {}
     doc.pop("localOnly", None)
-    mc.save()
     reg = {"skills": {}}
-    names = set(store.names())
+    backups = transfer.backup_dir("disconnect")
+    st = read_json(data_dir() / "state/store.json", {}) or {}
+    pending = {}
+    expected = {}
+    snapshot = {}
     for sk in hub.list_skills():
-        if sk["name"] not in names:
-            continue
         gids = [id_map[g] for g in sk.get("groupIds") or [] if g in id_map]
-        if gids:
-            reg["skills"][sk["name"]] = {"id": sk["id"], "groupIds": gids}
-    from .util import write_json
-
+        if not gids:
+            continue
+        name = sk["name"]
+        if name in reg["skills"]:
+            raise SmsyncError(f"{name}: multiple visible copies on Hub")
+        if not valid_name(name):
+            raise SmsyncError(f"invalid skill name {name!r}")
+        snapshot[name] = (sk["id"], sorted(sk.get("groupIds") or []), file_digests(sk))
+        sk = _included(sk, store)
+        actual = store.scan(name)
+        expected[name] = file_digests(sk)
+        if "SKILL.md" not in expected[name]:
+            raise SmsyncError(f"{name}: missing SKILL.md")
+        if actual != expected[name]:
+            base = st.get("skills", {}).get(name, {}).get("base")
+            if name in st.get("skipped", {}) or (
+                base and actual and actual != base and not coordination.partial(name, actual, expected[name])
+            ):
+                raise SmsyncError(f"{name}: unsynced local edits; resolve before disconnect")
+            old = store.read_all(name)
+            files = transfer.complete_files(hub, sk, old)
+            pending[name] = (old, files)
+        reg["skills"][name] = {"id": sk["id"], "groupIds": gids}
+    if snapshot != _subscriptions(hub, id_map):
+        raise SmsyncError("Hub skills or membership changed during disconnect; retry")
+    refreshed = _index(hub.list_groups())
+    for group in groups:
+        for key in ("id", "instructions", "servers"):
+            if hub_groups[group].get(key) != refreshed.get(group, {}).get(key):
+                raise SmsyncError(f"{group}: Hub group changed during disconnect; retry")
+    counts = {"groups": len(groups), "skills": len(reg["skills"]), "servers": servers_added}
+    if dry_run:
+        return counts
+    if migration_url:
+        coordination.begin("disconnect", migration_url)
+    for name, (old, files) in pending.items():
+        if store.scan(name) != transfer.digests(old):
+            raise SmsyncError(f"{name}: changed during disconnect")
+        transfer.backup(backups / name, old)
+        if migration_url:
+            coordination.writing(name, transfer.digests(old), expected[name])
+        store.write_skill(name, files)
+    for name, digests in expected.items():
+        if store.scan(name) != digests:
+            raise SmsyncError(f"{name}: disconnect verification failed")
+    coordination.checkpoint("files")
+    mc.save()
+    if local.registry_path.exists():
+        transfer.backup(backups, {"local-registry.json": local.registry_path.read_bytes()})
     write_json(local.registry_path, reg)
     local.reload()
-    return {"groups": len(groups), "skills": len(reg["skills"]), "servers": servers_added}
+    if local.reg != reg or local.mcp.doc != mc.doc:
+        raise SmsyncError("group membership or MCP configuration verification failed")
+    return counts

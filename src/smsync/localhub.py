@@ -18,9 +18,10 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from .hub import VersionConflict
 from .localfs import SkillDir, valid_name
 from .mcpconfig import McpConfig
-from .util import SmsyncError, data_dir, read_json, sha256_bytes, write_json
+from .util import SmsyncError, data_dir, digest_map, read_json, sha256_bytes, write_json
 
 LOCAL_ONLY = "this is a hub feature; local mode has no hub (connect one with `smsync hub connect URL`)"
 
@@ -67,9 +68,11 @@ class LocalHub:
 
     def _record(self, name: str) -> dict:
         ent = self.reg["skills"][name]
-        files = [{"path": p, "digest": "sha256:" + d} for p, d in sorted(self._scan(name).items())]
+        digests = self._scan(name)
+        files = [{"path": p, "digest": "sha256:" + d} for p, d in sorted(digests.items())]
         return {
             "id": ent["id"],
+            "version": digest_map(digests),
             "name": name,
             "groupIds": list(ent.get("groupIds") or []),
             "enabled": True,
@@ -84,6 +87,7 @@ class LocalHub:
         raise SmsyncError(f"no local skill with id {skill_id}")
 
     def reload(self) -> None:
+        self._digests.clear()
         self.reg = read_json(self.registry_path, None) or {"skills": {}}
         self.reg.setdefault("skills", {})
         self.mcp.load()
@@ -97,28 +101,22 @@ class LocalHub:
 
     # ------------------------------------------------------------------ skills
     def list_skills(self) -> list[dict]:
-        out = []
-        stale = []
+        # Missing files can be a transient editor save. Only explicit mutations change membership.
         names = set(self.store.names())
-        for name in sorted(self.reg["skills"]):
-            if name in names:
-                out.append(self._record(name))
-            else:
-                stale.append(name)  # removed from the store: gone from the local "hub" as well
-        if stale:
-            for n in stale:
-                self.reg["skills"].pop(n, None)
-            self._save()
-        return out
+        return [self._record(n) for n in sorted(self.reg["skills"]) if n in names]
 
     def get_file(self, skill_id: str, path: str) -> bytes:
         name = self._name_of(skill_id)
         return (self.store.path(name) / path).read_bytes()
 
-    def upload_skill(self, name: str, files: dict[str, bytes]) -> dict:
+    def upload_skill(self, name: str, files: dict[str, bytes], *, expected_version: str | None = None) -> dict:
         if not valid_name(name):
             raise SmsyncError(f"invalid skill name {name!r}")
-        if name not in self.store.names() or self.store.read_all(name) != files:
+        if expected_version is not None and (
+            name not in self.reg["skills"] or digest_map(self.store.scan(name)) != expected_version
+        ):
+            raise VersionConflict("local content changed during upload", 409)
+        if self.store.read_all(name) != files:
             self.store.write_skill(name, files)
         ent = self.reg["skills"].setdefault(name, {"id": str(uuid.uuid4()), "groupIds": []})
         ent.setdefault("id", str(uuid.uuid4()))
@@ -128,7 +126,7 @@ class LocalHub:
     def set_publication(self, skill: dict, **changes: Any) -> dict:
         name = self._name_of(skill["id"])
         if "groupIds" in changes:
-            known = {g.get("id") for g in self.mcp.groups}
+            known = {g["id"] for g in self.list_groups()}
             self.reg["skills"][name]["groupIds"] = [g for g in dict.fromkeys(changes["groupIds"]) if g in known]
             self._save()
         return self._record(name)
@@ -147,10 +145,8 @@ class LocalHub:
 
     def list_groups(self) -> list[dict]:
         missing = [g for g in self.mcp.groups if not g.get("id")]
-        for g in missing:  # hand-written groups get an id once
-            g["id"] = str(uuid.uuid4())
-        if missing:
-            self.mcp.save()
+        for g in missing:  # deterministic until the next explicit configuration save
+            g["id"] = str(uuid.uuid5(uuid.NAMESPACE_URL, "smsync:local:" + g["name"]))
         return [dict(g) for g in self.mcp.groups]
 
     def create_group(self, name: str, description: str = "", skills_delivery: str = "off", instructions=None) -> dict:

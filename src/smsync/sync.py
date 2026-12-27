@@ -53,6 +53,9 @@ class Syncer:
         gids = {g for vs in active for g in vs.gids.values()}
         catalog = self.store.build_catalog(hub_skills, gids)
         self.store.catalog = catalog
+        for name in resume or ():
+            if name in self.store.skipped and self.store.skipped[name] == (catalog.get(name) or {}).get("id"):
+                del self.store.skipped[name]
         work = [vs for vs in active if (self.only is None or vs.v.key in self.only) and vs.usable()]
         for vs in work:
             vs.recover_imports(resume or set())

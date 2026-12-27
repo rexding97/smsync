@@ -3,7 +3,9 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 from pathlib import Path
@@ -54,6 +56,114 @@ class GatewayBase(unittest.TestCase):
 
 
 class GatewayCoreTests(GatewayBase):
+    def test_http_session_cleanup_waits_for_active_request(self):
+        from smsync.gateway import HttpUpstream
+
+        upstream = HttpUpstream("test", {"url": "https://example.invalid"})
+        upstream.protocol = "2025-06-18"
+        upstream.session = "temporary"
+        started, release = threading.Event(), threading.Event()
+
+        def paused(*args):
+            started.set()
+            release.wait(2)
+            return {"result": {"ok": True}}
+
+        with (
+            mock.patch.object(upstream, "_post", side_effect=paused),
+            mock.patch("urllib.request.urlopen") as close,
+            ThreadPoolExecutor(1) as pool,
+        ):
+            pending = pool.submit(upstream.call_tool, "echo", {})
+            try:
+                self.assertTrue(started.wait(1))
+                upstream.close()
+                close.assert_not_called()
+            finally:
+                release.set()
+            self.assertTrue(pending.result(timeout=2)["ok"])
+            close.assert_called_once()
+
+    def test_repeated_start_stop_joins_both_threads(self):
+        for _ in range(4):
+            http = HttpGateway(Gateway(self.path), 0)
+            http.start()
+            http.stop()
+            self.assertFalse(http.thread.is_alive())
+            self.assertFalse(http.reaper.is_alive())
+
+    def test_reaper_preserves_active_call(self):
+        self.gw.list_tools("small")
+        up = self.gw.upstreams["fake"]
+        entered, release = threading.Event(), threading.Event()
+        send = up._send
+
+        def paused(*args):
+            entered.set()
+            release.wait(3)
+            return send(*args)
+
+        with mock.patch.object(up, "_send", side_effect=paused), ThreadPoolExecutor(1) as pool:
+            result = pool.submit(self.gw.call_tool, "small", "fake-echo", {"text": "long"})
+            try:
+                self.assertTrue(entered.wait(2))
+                self.gw.idle = 0
+                self.gw.reap()
+                self.assertTrue(up._alive())
+            finally:
+                release.set()
+            self.assertEqual(result.result(2)["content"][0]["text"], "long!")
+        self.gw.reap()
+        self.assertFalse(up._alive())
+
+    def test_duplicate_tool_routes_rejected_even_before_first_list(self):
+        a, b = self.gw.upstreams.values()
+        a.tools_cache = [{"name": "two-echo"}, {"name": "echo"}]
+        b.tools_cache = [{"name": "echo"}]
+        r = call(self.gw, "common", "tools/call", {"name": "fake-two-echo"})
+        self.assertTrue(r["result"].get("isError"))
+        tools, errors = self.gw.list_tools("common")
+        self.assertEqual([t["name"] for t in tools], ["fake-echo"])
+        self.assertIn("fake-two-echo", str(errors))
+        b.tools_cache = []
+        with mock.patch.object(a, "call_tool", return_value={}) as invoke:
+            self.gw.call_tool("common", "fake-two-echo", {})
+            invoke.assert_called_once_with("two-echo", {}, None)
+
+    def test_slow_discovery_is_shared_and_other_server_remains_available(self):
+        self.gw.discovery_timeout = 0.2
+        slow, fast = self.gw.upstreams.values()
+        release = threading.Event()
+
+        def blocked():
+            release.wait(2)
+            return [{"name": "delayed"}]
+
+        with (
+            mock.patch.object(slow, "list_tools", side_effect=blocked) as fetch,
+            mock.patch.object(fast, "list_tools", return_value=[{"name": "ready"}]),
+            ThreadPoolExecutor(4) as pool,
+        ):
+            try:
+                jobs = [pool.submit(self.gw.list_tools, "common") for _ in range(4)]
+                for job in jobs:
+                    tools, failed = job.result(timeout=1)
+                    self.assertEqual([t["name"] for t in tools], ["fake-two-ready"])
+                    self.assertTrue(failed)
+                self.assertEqual(fetch.call_count, 1)
+            finally:
+                release.set()
+
+    def test_parallel_calls_across_reload_cycles(self):
+        with ThreadPoolExecutor(6) as pool:
+            for _ in range(10):
+                self.gw.reload(force=True)
+                jobs = [pool.submit(self.gw.call_tool, "common", "fake-echo", {"text": str(i)}) for i in range(12)]
+                for i, job in enumerate(jobs):
+                    self.assertEqual(job.result(3)["content"][0]["text"], str(i) + "!")
+        self.assertEqual(self.gw.stats()["calls"], 120)
+        self.assertEqual(self.gw.stats()["active"], 0)
+
     def test_initialize_and_prefixed_tools(self):
         r = call(self.gw, "common", "initialize", {"protocolVersion": "2025-06-18"})
         self.assertEqual(r["result"]["protocolVersion"], "2025-06-18")
@@ -98,6 +208,15 @@ class GatewayCoreTests(GatewayBase):
         names = [t["name"] for t in call(self.gw, "small", "tools/list")["result"]["tools"]]
         self.assertIn("third-add", names)
 
+    def test_stdio_drains_calls_on_eof(self):
+        req = {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "fake-echo"}}
+        data = b"".join(json.dumps(dict(req, id=i)).encode() + b"\n" for i in range(32))
+        out = BytesIO()
+        serve_stdio(self.gw, "small", BytesIO(data), out)
+        rows = [json.loads(raw) for raw in out.getvalue().splitlines()]
+        self.assertEqual(sorted(row["id"] for row in rows), list(range(32)))
+        self.assertFalse(any(row.get("result", {}).get("isError") for row in rows))
+
     def test_stdio_front_end(self):
         lines = [
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
@@ -134,6 +253,24 @@ class HttpGatewayTests(GatewayBase):
         r = c.getresponse()
         data = r.read()
         return r.status, (json.loads(data) if data and r.getheader("Content-Type") == "application/json" else data), r
+
+    def test_health_counters_and_hybrid_collision(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=3)
+        try:
+            conn.request("GET", "/healthz")
+            body = conn.getresponse().read().decode()
+        finally:
+            conn.close()
+        self.assertIn("active=0", body)
+        self.assertNotIn("common", body)
+        hybrid = Gateway(self.path, hub=(f"http://127.0.0.1:{self.port}", "unused"))
+        try:
+            tools, failed = hybrid.list_tools("small")
+            self.assertEqual(tools, [])
+            self.assertIn("fake-echo", str(failed))
+            self.assertTrue(call(hybrid, "small", "tools/call", {"name": "fake-echo"})["result"]["isError"])
+        finally:
+            hybrid.close()
 
     def test_http_round_trip(self):
         st, body, r = self.post("/mcp/common", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})

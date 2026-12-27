@@ -30,7 +30,8 @@ from urllib.parse import unquote
 
 from . import __version__
 from .localfs import frontmatter_name, safe_rel, valid_name
-from .util import SmsyncError, data_dir, read_json, sha256_bytes, write_json
+from .transfer import digests as digests
+from .util import SmsyncError, data_dir, read_json, write_json
 
 MAX_TARBALL = 200 * 1024 * 1024
 MAX_SKILL_BYTES = 20 * 1024 * 1024
@@ -181,10 +182,6 @@ def fetch(spec: Spec, commit: str | None = None) -> tuple[str, str, str, dict[st
     if not valid_name(name):
         raise SmsyncError(f"{spec.label()}: SKILL.md has no valid 'name' ({name!r})")
     return name, commit, path, skill
-
-
-def digests(files: dict[str, bytes]) -> dict[str, str]:
-    return {p: sha256_bytes(b) for p, b in files.items()}
 
 
 # ------------------------------------------------------------------ records

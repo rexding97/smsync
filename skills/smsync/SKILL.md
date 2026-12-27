@@ -44,7 +44,7 @@ after they agree.
   API keys: do not print it; use `smsync mcp list`.
 - Hub mode: ask the user for the hub URL and their MCPHub username; let them type the password
   into the prompt themselves (or pipe it with `--password-stdin` only if they insist).
-- Run `--dry-run` first and show the plan for `import skills`, `import mcp`, `hub connect`, the
+- Run `--dry-run` first and show the plan for `import skills`, `import mcp`, `hub connect`, `hub disconnect`, the
   first real `sync` on a machine or project, and anything that deletes.
 - When `import skills` reports differing copies, show them to the user and let them choose
   (`--prefer AGENT|store|newest`); never pick for them.
@@ -107,7 +107,11 @@ local unless told otherwise. On the other machines: `smsync init --hub URL && sm
 smsync sync --dry-run && smsync sync`. If the hub already has skills, the first sync downloads
 them; a differing local copy is backed up and the hub version wins.
 
-`smsync hub disconnect [--revoke]` copies everything this machine uses back to local mode.
+Preview with `smsync hub disconnect --dry-run`. Confirm the plan before switching with
+`smsync hub disconnect`. Use `--revoke` only when the user also wants the machine's Hub keys removed.
+A connect preview may log in to read metadata. Machine keys are created only after confirmation.
+For a skipped conflict, compare both copies before `smsync sync --dry-run --resume NAME`.
+The Hub copy can replace local files on first contact.
 
 Agents can also talk to the hub directly: `gateway = false` under `[mcp]`, then
 `smsync key ensure`, `echo 'eval "$(smsync env)"' >> ~/.bashrc` (or `~/.zshrc`), and
@@ -192,11 +196,13 @@ UI; every machine picks them up through the `smsync` entry (shared groups get `s
 | `skill contains binary files ...` | The hub cannot serve binary files to other machines; remove them, or pass `--allow-binary` to publish anyway. |
 | `server '...' is not registered` / `has no tools` | `smsync group list` / the MCPHub UI shows the registered servers and their tools. |
 | Client cannot connect / 401 on `<hub>/mcp/<group>` | `smsync key ensure`, then a new shell (`echo ${SMSYNC_MCP_TOKEN:+set}`), then restart the client. |
-| `another smsync sync/daemon is running` | The service holds the lock; use `smsync service status` or stop it before manual runs. |
+| `another smsync writer` | Retry after the active command or daemon cycle finishes. Leave the lock file alone. |
+| Interrupted migration | Read `migration` in `smsync status --json`. Repeat the same Hub command with the original options. Keep the state directory intact. |
+| Ambiguous tool | Run `smsync mcp tools GROUP`. Rename one server or narrow its tool list. |
 | Wrong edit / want an old version | `smsync history <skill> -p`, then `smsync restore <skill> <rev>` |
 | `incomplete backup` | Permanent deletion stopped. Restore the deleted view entry to cancel. Check other machines for matching binaries before retrying. |
 | `digest mismatch` | The downloaded bytes differ from the listing. Wait for edits to finish, then preview again. |
 | Lost local files | Check `~/.local/share/smsync/backups/<time>-<reason>/` and `smsync history`. |
-| Start over on a machine (hub mode) | stop the service, delete `~/.local/share/smsync/state/` and `store/`, run `smsync sync` (hub wins, local copies backed up). |
+| Incomplete recovery | Preserve state, store and backups. Check `smsync status --json`, compare both copies and preview before retrying. |
 
 Logs: `journalctl --user -u smsync` (Linux) or `~/.local/share/smsync/logs/smsync.log` (macOS).

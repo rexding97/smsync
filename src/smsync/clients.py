@@ -15,13 +15,11 @@ import os
 import re
 import shutil
 import subprocess
-import tempfile
-import time
 import tomllib
 from pathlib import Path
 
-from . import agents
-from .util import SmsyncError, atomic_write, data_dir, log
+from . import agents, transfer
+from .util import SmsyncError, atomic_write, log
 
 CLIENTS = tuple(agents.MCP_AGENTS)
 
@@ -165,10 +163,7 @@ def _edit_json(path: Path, raw: str, client: str, name: str, entry: dict | None)
 
 def _write_with_backup(path: Path, text: str) -> None:
     if path.exists():
-        root = data_dir() / "backups"
-        root.mkdir(parents=True, exist_ok=True)
-        bdir = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), suffix="-client-config", dir=root))
-        shutil.copy2(path, bdir / (path.parent.name + "__" + path.name))
+        transfer.backup(transfer.backup_dir("client-config"), {path.parent.name + "__" + path.name: path.read_bytes()})
         mode = path.stat().st_mode & 0o7777
     else:
         mode = 0o644

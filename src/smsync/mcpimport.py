@@ -201,8 +201,9 @@ def apply(items: dict[str, Item], mc: McpConfig, group: str, local_only: bool) -
     return remove
 
 
-def remove_from_agents(found: list[Found]) -> None:
+def remove_from_agents(found: list[Found]) -> bool:
     """Take the imported entries out of the agents' configs (files are backed up first)."""
+    success = True
     for f in found:
         if not f.removable:
             log(f"  {f.agent:9} keep       {f.name} in {f.where} (remove it by hand)")
@@ -215,6 +216,10 @@ def remove_from_agents(found: list[Found]) -> None:
                 st = "removed" if r.returncode == 0 else f"failed: {(r.stderr or r.stdout).strip()}"
             else:
                 st = clients.merge_entry(Path(f.where), f.agent, f.name, None)
+            if st not in ("removed", "absent"):
+                success = False
             log(f"  {f.agent:9} {st:10} {f.name} ({f.where})")
         except Exception as e:
+            success = False
             warn(f"{f.agent}: could not remove {f.name} from {f.where}: {e}")
+    return success
