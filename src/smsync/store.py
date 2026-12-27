@@ -259,7 +259,8 @@ class Store:
     def _upload(
         self, name: str, sk: dict | None, add: list[str], gids: set[str], extra: dict[str, bytes], real: dict[str, str]
     ) -> dict:
-        self._log("UPLOAD", name, f"({len(real)} files)")
+        local = getattr(self.hub, "kind", "hub") == "local"
+        self._log("ADD" if local and sk is None else "UPLOAD", name, f"({len(real)} files)")
         if self.dry:
             return sk or {"id": "?", "name": name, "groupIds": add}
         payload = self.local.read_all(name)
@@ -267,7 +268,11 @@ class Store:
             raise ValueError("local files changed before upload; retry when editing is complete")
         payload.update({p: b for p, b in extra.items() if p not in payload})
         try:
-            data = self.hub.upload_skill(name, payload, expected_version=sk.get("version") if sk else None)
+            data = (
+                self.hub.upload_skill(name, payload)
+                if local
+                else self.hub.upload_skill(name, payload, expected_version=sk.get("version") if sk else None)
+            )
         except VersionConflict:
             # A daemon retry must not silently turn this race into a local-wins conflict.
             self.pause(name)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -36,8 +37,19 @@ def _mcp(client: str) -> agents.Mcp:
     return a.mcp
 
 
-def entry_for(client: str, url: str, env_var: str, name: str = "smsync") -> dict:
-    return _mcp(client).entry(name, url, env_var)
+NOAUTH = "SMSYNC_NOAUTH_PLACEHOLDER"
+
+
+def make_entry(m: agents.Mcp, name: str, url: str, env_var: str | None) -> dict:
+    """An agent's entry for `url`. env_var None = no key at all (the local gateway without a token):
+    every field that would carry the key (headers, bearer env var, auth table, ...) is left out."""
+    if env_var:
+        return m.entry(name, url, env_var)
+    return {k: x for k, x in m.entry(name, url, NOAUTH).items() if NOAUTH not in str(x)}
+
+
+def entry_for(client: str, url: str, env_var: str | None, name: str = "smsync") -> dict:
+    return make_entry(_mcp(client), name, url, env_var)
 
 
 def project_paths(root: Path) -> dict[str, Path]:
@@ -298,10 +310,10 @@ def server_entries(name: str, groups: list[str]) -> list[tuple[str, str]]:
     return [(name if i == 0 else f"{name}-{g}", g) for i, g in enumerate(groups)]
 
 
-def _write(client: str, path: Path, name: str, hub_url: str, groups: list[str], env_var: str, dry: bool) -> str:
+def _write(client: str, path: Path, name: str, hub_url: str, groups: list[str], env_var: str | None, dry: bool) -> str:
     """All of one client's entries into one file; returns the combined status."""
     m = _mcp(client)
-    entries = {n: m.entry(n, group_url(hub_url, g), env_var) for n, g in server_entries(name, groups)}
+    entries = {n: make_entry(m, n, group_url(hub_url, g), env_var) for n, g in server_entries(name, groups)}
     if m.fmt not in ("json", "toml"):
         text = path.read_text(encoding="utf-8") if path.exists() else ""
         urls = [e.get("url") or e.get("uri") for e in entries.values()]
@@ -332,7 +344,7 @@ def write_user(
         m = _mcp(client)
         if m.user_cli:
             for entry_name, g in server_entries(name, groups):
-                entry = m.entry(entry_name, group_url(hub_url, g), env_var)
+                entry = make_entry(m, entry_name, group_url(hub_url, g), env_var)
                 out.append((client, f"claude mcp {entry_name} (user scope)", _claude_user(entry_name, entry, dry)))
         elif m.user:
             path = m.user()
@@ -346,19 +358,35 @@ def _claude_user(name: str, entry: dict, dry: bool) -> str:
     if not shutil.which("claude"):
         log("claude CLI not found; run this yourself:", " ".join(cmd[:-1]), f"'{cmd[-1]}'")
         return "manual"
-    exists = subprocess.run(["claude", "mcp", "get", name], capture_output=True).returncode == 0
+    old = _claude_user_entry(name)
+    if old is None:
+        exists = subprocess.run(["claude", "mcp", "get", name], capture_output=True).returncode == 0
+        if exists:  # defined elsewhere (or ~/.claude.json unreadable): leave it alone
+            log(f"Claude Code already has an MCP server named {name!r} outside the user scope; leaving it")
+            return "exists"
+    elif old == entry:
+        return "unchanged"
     if dry:
-        return "exists" if exists else "would run claude mcp add-json"
-    if exists:
-        # never remove a working entry just to re-add it: if add-json then failed, the user would lose it
-        log(
-            f"Claude Code already has an MCP server named {name!r}; leaving it. To replace it run:",
-            f"claude mcp remove --scope user {name} &&",
-            " ".join(cmd[:-1]),
-            f"'{cmd[-1]}'",
-        )
-        return "exists"
+        return "would update" if old is not None else "would run claude mcp add-json"
+    if old is not None:
+        r = subprocess.run(["claude", "mcp", "remove", "--scope", "user", name], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise SmsyncError(f"claude mcp remove failed: {r.stderr.strip() or r.stdout.strip()}")
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
+        if old is not None:  # never leave the user without the entry they had
+            subprocess.run(["claude", "mcp", "add-json", "--scope", "user", name, json.dumps(old)], capture_output=True)
         raise SmsyncError(f"claude mcp add-json failed: {r.stderr.strip() or r.stdout.strip()}")
-    return "added"
+    return "updated" if old is not None else "added"
+
+
+def _claude_user_entry(name: str) -> dict | None:
+    """The user-scope entry `name` in Claude Code's ~/.claude.json, or None."""
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    path = Path(base).expanduser() / ".claude.json" if base else Path.home() / ".claude.json"
+    try:
+        servers = json.loads(path.read_text(encoding="utf-8")).get("mcpServers") or {}
+    except (OSError, ValueError, AttributeError):
+        return None
+    e = servers.get(name)
+    return e if isinstance(e, dict) else None

@@ -27,6 +27,89 @@
 - Batch JSON and TOML group edits into one write and one backup per changed existing client file.
 - Avoid repeated store directory enumeration for each skill during planning.
 
+## 0.8.0 - 2026-12-18
+
+Connect an MCPHub when you need several machines.
+
+- `smsync hub connect URL`: log in (per-machine key, password not stored), create the local groups
+  on the hub, upload the skills (where the hub already has a different version: ask, or
+  `--prefer local|hub`; the other copy is backed up, a taken hub version is recorded in history),
+  and choose which MCP servers to share (`--share`, `--keep-local`, `--share-all`; default: HTTP
+  servers shared, stdio servers kept on this machine). `--dry-run` shows the plan.
+- Hybrid gateway: in hub mode the local gateway serves each group's hub servers plus the servers
+  kept on this machine, behind the same `smsync` entry.
+- `smsync hub disconnect [--revoke]`: copy the groups, instructions, MCP servers and skill
+  membership this machine uses back to local mode.
+- `smsync history NAME --hub`, `smsync restore NAME REV --hub`: the hub's revision history of a
+  skill.
+- Hub revision times are shown in local time.
+- `clients write --user` now updates Claude Code's user-scope entries when they point elsewhere
+  (e.g. from the hub to the gateway); if re-adding fails, the old entry is put back. Identical
+  entries report `unchanged`.
+- The gateway's `/healthz` and start log name the hub in hybrid mode; a client hanging up mid-answer
+  no longer prints a traceback.
+- Claude Code plugin marketplace: `/plugin install smsync --marketplace rexding97/smsync`
+  (`.claude-plugin/`); also `npx skills add rexding97/smsync`.
+- README and the bundled skill now describe SMsync as a local manager first, with MCPHub for
+  several machines.
+
+## 0.7.0 - 2026-12-18
+
+One MCP gateway for every agent.
+
+- The service serves each group's MCP servers at `http://127.0.0.1:27027/mcp/<group>` (the same
+  path as on MCPHub; `[mcp] gateway`, `port`). Tools are named `<server>-<tool>` like MCPHub does.
+  stdio servers start on first use, are shared by all agents, restart when they die and stop when
+  idle; streamable HTTP servers (JSON or SSE answers) work as well. A group's tool whitelist is
+  honoured. Listens on 127.0.0.1 only, refuses foreign `Host`/`Origin` headers (DNS rebinding);
+  no key needed by default (`local_token = true` to require one). `${VAR}` works in server configs.
+- `smsync mcp list / add / remove / tools / serve`: manage the servers in `~/.config/smsync/mcp.json`
+  (MCPHub's format, mode 600, backed up before every change); `mcp serve GROUP` is the same
+  gateway over stdio.
+- `smsync import mcp`: collect the MCP servers configured in the agents (JSON/TOML configs and
+  Claude Code's user scope), dedupe, add them to a group and replace them in the agents with the
+  one gateway entry (`--keep` leaves them; `--prefer AGENT` when settings differ).
+- `clients write` points agents at the gateway when it is on, without any key in the entry.
+
+## 0.6.0 - 2026-12-18
+
+Local mode: SMsync works without an MCPHub.
+
+- `smsync init` without `--hub` sets up local mode: groups live in `~/.config/smsync/mcp.json`
+  (MCPHub's own format), skill membership in `<data>/state/local-registry.json`, and the store is
+  the content. The same commands work in both modes (`group create/list/delete`, `skill groups`,
+  `skill list`, `history`, `restore`, projects). Hub-only commands (`login`, `logout`) say so.
+- `smsync import skills`: collect skills from the agents' own skill dirs (Claude Code, Hermes,
+  Kiro, ... and older dirs such as `~/.codex/skills`, `~/.kimi-code/skills`,
+  `~/.config/opencode/skills`), dedupe identical copies, and never pick between differing copies
+  on its own (asks in a terminal, otherwise skips; `--prefer newest|store|<agent>`). Versions not
+  kept are committed to the store history (`smsync restore NAME REV`) and backed up; originals
+  become links to the view, or are removed where the agent reads `~/.agents/skills` anyway.
+  Sources recorded by the skills.sh CLI lock files are carried over.
+- Skill sources: `skill add` records where a skill came from (now fetched by SMsync itself: commit
+  via `git ls-remote`, files from the codeload tarball of that commit; no GitHub API rate limit),
+  `skill check` looks for newer commits, `skill update` updates and never overwrites local edits
+  silently (`--force` keeps them in the history), `skill source NAME SPEC` sets one by hand.
+- `skill off/on NAME [--project]`: hide a skill in a view without deleting it (`exclude`).
+- `group off/on NAME [--project]`: hide a group's skills in a view; they stay in the store
+  (`disabled_groups`). `group delete NAME`.
+- Fix: a skill added to `exclude` now leaves the view (its link stayed before).
+
+## 0.5.0 - 2026-12-17
+
+- `group bind <group> <server> [--tools a,b|all]` / `group unbind <group> <server>`: add an MCP
+  server to a group, change its tool whitelist, or remove it from the CLI (no web UI needed).
+  Server names are checked against the hub; tool names are checked when the hub reports them.
+  `group list` shows each server with its tool count.
+- `skill add OWNER/REPO[@SKILL] [--group G]` (or a skills.sh / GitHub directory URL): import a
+  skill through MCPHub's remote import (pinned commit, frontmatter validated by the hub), verify
+  the name and that all files are text, and publish it to one group. Binary files are refused
+  unless `--allow-binary` (the hub API cannot serve them to other machines); a failed import or
+  check is rolled back by deleting the just-imported skill.
+- Groups created by smsync (`group create`, `project init`) now default to
+  `skillsDelivery = "off"`: skills travel as files, so MCPHub does not serve them a second time
+  over MCP. Pass `--delivery both` if you want MCP-level skill delivery.
+
 ## 0.4.1 - 2026-12-15
 
 - `clients write` no longer asks for confirmation when Claude Code already has the entry (the

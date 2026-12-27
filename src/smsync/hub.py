@@ -185,14 +185,15 @@ class Hub:
             raise HubError(f"GET {path}: unexpected list response; check MCPHub compatibility")
         return rows
 
+    def import_skill(self, url: str) -> dict:
+        """Import a skill from a skills.sh URL or GitHub directory URL; starts unpublished."""
+        return self._call("POST", "/api/skills", {"url": url})
+
     def list_skills(self) -> list[dict]:
         rows = self._list("/api/skills", "id", "name")
         if any(not isinstance(s.get("groupIds"), list) or not isinstance(s.get("files"), list) for s in rows):
             raise HubError("GET /api/skills: missing groupIds or files")
         return rows
-
-    def list_revisions(self, skill_id: str) -> list[dict]:
-        return self._list(f"/api/skills/{skill_id}/revisions", "revision", "version")
 
     def upload_skill(self, name: str, files: dict[str, bytes], *, expected_version: str | None = None) -> dict:
         boundary = "----smsync" + uuid.uuid4().hex
@@ -228,12 +229,30 @@ class Hub:
             raise BinaryFile(path)
         raise HubError(f"unexpected file payload for {path}: keys={sorted(d)}")
 
+    # ------------------------------------------------------------ skill revisions (MCPHub >= #1832)
+    def list_revisions(self, skill_id: str) -> list[dict]:
+        return self._list(f"/api/skills/{skill_id}/revisions", "revision", "version")
+
+    def restore_revision(self, skill_id: str, revision: int) -> dict:
+        return self._call("POST", f"/api/skills/{skill_id}/revisions/{int(revision)}/restore", {})
+
+    # ------------------------------------------------------------ servers
+    def list_servers(self) -> list[dict]:
+        return self._call("GET", "/api/servers") or []
+
+    def get_server(self, name: str) -> dict:
+        """{name, status, tools, config}; the full config for the server's owner or an admin."""
+        return self._call("GET", f"/api/servers/{urllib.parse.quote(name, safe='')}") or {}
+
+    def create_server(self, name: str, config: dict) -> dict:
+        return self._call("POST", "/api/servers", {"name": name, "config": config})
+
     # ------------------------------------------------------------ groups
     def list_groups(self) -> list[dict]:
         return self._list("/api/groups", "id", "name")
 
     def create_group(
-        self, name: str, description: str = "", skills_delivery: str = "both", instructions: str | None = None
+        self, name: str, description: str = "", skills_delivery: str = "off", instructions: str | None = None
     ) -> dict:
         body: dict[str, Any] = {
             "name": name,

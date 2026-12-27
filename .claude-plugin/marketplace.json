@@ -1,0 +1,12 @@
+{
+  "name": "smsync",
+  "description": "SMsync - local skill & MCP manager for AI agents, MCPHub for many machines",
+  "owner": { "name": "rexding97", "url": "https://github.com/rexding97" },
+  "plugins": [
+    {
+      "name": "smsync",
+      "source": "./",
+      "description": "Install and operate SMsync: import and dedupe skills from every agent, groups with on/off, one local MCP gateway, MCPHub for several machines."
+    }
+  ]
+}

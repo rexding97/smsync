@@ -1,3 +1,3 @@
-"""smsync - Skill & MCP sync through MCPHub."""
+"""SMsync - one place for your AI agents' skills and MCP servers; MCPHub for many machines."""
 
-__version__ = "0.4.1"
+__version__ = "0.8.0"

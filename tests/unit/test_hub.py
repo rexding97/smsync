@@ -77,7 +77,7 @@ class HubTests(unittest.TestCase):
             ).encode(),
         ]
         with (
-            patch("smsync.cli.load_user_config"),
+            patch("smsync.cli.load_user_config", return_value=unittest.mock.Mock(local=False)),
             patch("smsync.cli.Hub", return_value=self.hub),
             redirect_stdout(StringIO()) as out,
         ):
