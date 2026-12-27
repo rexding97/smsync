@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 import ssl
 import time
 import urllib.error
@@ -32,8 +33,12 @@ class HubError(SmsyncError):
         self.status = status
 
 
+class VersionConflict(HubError):
+    """An upload raced with a newer or deleted Hub revision."""
+
+
 class BinaryFile(Exception):
-    """The hub REST API does not serve the content of binary files."""
+    """The preview endpoint withheld binary or oversized content."""
 
 
 @dataclass
@@ -144,6 +149,8 @@ class Hub:
                 "management calls need a key with access type 'all'",
                 status,
             )
+        if status == 409 and isinstance(data, dict) and data.get("code") == "SKILL_VERSION_CONFLICT":
+            raise VersionConflict(f"{method} {path}: Hub content changed during upload; review both versions", status)
         if status >= 400 or (isinstance(data, dict) and data.get("success") is False):
             raise HubError(f"{method} {path} failed (HTTP {status}): {msg or data}", status)
         return data.get("data") if isinstance(data, dict) and "data" in data else data
@@ -169,15 +176,36 @@ class Hub:
         return data.get("data") or {}
 
     # ------------------------------------------------------------ skills
-    def list_skills(self) -> list[dict]:
-        return self._call("GET", "/api/skills") or []
+    def _list(self, path: str, *required: str) -> list[dict]:
+        # Missing data must never be interpreted as a remote mass deletion.
+        rows = self._call("GET", path)
+        if not isinstance(rows, list) or any(
+            not isinstance(row, dict) or any(not row.get(k) for k in required) for row in rows
+        ):
+            raise HubError(f"GET {path}: unexpected list response; check MCPHub compatibility")
+        return rows
 
-    def upload_skill(self, name: str, files: dict[str, bytes]) -> dict:
+    def list_skills(self) -> list[dict]:
+        rows = self._list("/api/skills", "id", "name")
+        if any(not isinstance(s.get("groupIds"), list) or not isinstance(s.get("files"), list) for s in rows):
+            raise HubError("GET /api/skills: missing groupIds or files")
+        return rows
+
+    def list_revisions(self, skill_id: str) -> list[dict]:
+        return self._list(f"/api/skills/{skill_id}/revisions", "revision", "version")
+
+    def upload_skill(self, name: str, files: dict[str, bytes], *, expected_version: str | None = None) -> dict:
         boundary = "----smsync" + uuid.uuid4().hex
         head = (
             f'--{boundary}\r\nContent-Disposition: form-data; name="archive"; filename="{name}.zip"\r\n'
             "Content-Type: application/zip\r\n\r\n"
         ).encode()
+        if expected_version is not None:
+            if not re.fullmatch(r"[0-9a-f]{64}", expected_version):
+                raise HubError(f"{name}: invalid Hub content version")
+            head = (
+                f'--{boundary}\r\nContent-Disposition: form-data; name="expectedVersion"\r\n\r\n{expected_version}\r\n'
+            ).encode() + head
         body = head + build_zip(name, files) + f"\r\n--{boundary}--\r\n".encode()
         return self._call("POST", "/api/skills", raw=body, content_type=f"multipart/form-data; boundary={boundary}")
 
@@ -196,13 +224,13 @@ class Hub:
         for k in ("base64", "data", "content"):
             if isinstance(d.get(k), str):
                 return base64.b64decode(d[k])
-        if kind == "binary":
+        if kind in ("binary", "too-large"):
             raise BinaryFile(path)
         raise HubError(f"unexpected file payload for {path}: keys={sorted(d)}")
 
     # ------------------------------------------------------------ groups
     def list_groups(self) -> list[dict]:
-        return self._call("GET", "/api/groups") or []
+        return self._list("/api/groups", "id", "name")
 
     def create_group(
         self, name: str, description: str = "", skills_delivery: str = "both", instructions: str | None = None

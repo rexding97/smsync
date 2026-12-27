@@ -162,12 +162,33 @@ Codex 只有在项目被信任后才读取项目里的 `.codex/config.toml`（�
 | 在 Hub 上移出你的分组或删除 | 从中央仓库和各视图删除（先备份） |
 
 - 一个 skill 可以同时属于多个分组，但中央仓库里只有一份，所有视图看到的内容都一样。
-- `max_delete`（默认 2）限制单轮删除数量，删除类操作还要连续两轮都出现才执行；确认要批量删除时用 `smsync sync --max-delete N`。
-- 所有被覆盖或删除的版本都备份在 `~/.local/share/smsync/backups/`。
+- `max_delete`（默认 2）限制单轮删除数量，后台服务还要求删除类操作连续两轮都出现才执行；确认要批量删除时用 `smsync sync --max-delete N`。
+- 默认备份目录为 `~/.local/share/smsync/backups/`。永久删除 Hub skill 前会校验备份，缺少匹配的二进制文件时停止删除。
 - 版本历史（`history = true`，需要 git）：store 是一个本地 git 仓库，每个同步周期先提交本机修改
   （`edit NAME`），再提交同步动作（`download NAME`、`upload NAME` 等），并记录主机名，只在本地不推送。
   `smsync history [NAME] [-p]` 查看历史，`smsync restore NAME REV` 把 skill 回滚到旧版本，下次同步上传到所有机器。
 - 视图模式：`sync`（双向）、`pull`（只从 Hub 拉取；视图里的修改不会发布，Hub 有更新时会覆盖，先备份）、`off`。
+
+### 预演、删除和故障恢复
+
+先运行 `smsync sync --dry-run`。查看逐项日志，尤其是 `DELETE HUB`。这意味着非全局 skill 将退出最后一个分组，Hub 上的 skill 副本也将被永久删除。只想在当前视图隐藏时，请保留原文件并在该视图设置 `exclude = ["skill-name"]`。已有的受管链接或未修改的项目副本会退出视图，Hub 分组保持不变。
+
+预演会读取 Hub 和本地文件，不写入同步状态，也不锁定版本。确认后用相同范围运行 `smsync sync`。自动化脚本应检查退出码，部分操作失败返回 `2`，安全检查阻止操作返回 `3`。详情见[同步与恢复指南](docs/sync-safety.zh-CN.md)。
+
+### 中断后继续同步
+
+用 `smsync status` 查看未完成的传输，脚本可以读取 `smsync status --json`。先运行 `smsync sync --dry-run` 查看 `RECOVER` 记录。中断后若又修改了文件，请先另存并核对[恢复方向](docs/sync-safety.zh-CN.md#同步写到一半时中断)，再决定是否使用 `--resume`。
+
+### MCPHub 版本历史
+
+```bash
+smsync history data-pipeline --hub -n 5   # Hub 最近 5 个版本，含当前版本
+smsync history data-pipeline -p           # 本地 Git 的提交和差异
+```
+
+远端查询需要该 skill 的管理权限，只读，不依赖本地 Git。Hub 的 `r8` 等编号不能用于本地 `smsync restore`。v1.4.2 支持预览不超过 512 KiB 的文本和 PNG/JPEG。上传期间远端内容变化时，服务端可拒绝覆盖，后续同步会暂停该 skill 的上传。核对两边后使用 `smsync sync --dry-run --resume NAME` 预演，确认后去掉 `--dry-run`。详见[冲突处理](docs/sync-safety.zh-CN.md#上传期间远端发生变化)。
+
+### 更改分组
 
 调整 skill 的分组（以 Hub 为准，网页上改也可以）：
 

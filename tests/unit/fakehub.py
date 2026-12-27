@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 
-from smsync.hub import BinaryFile, HubError, publication_payload
+from smsync.hub import BinaryFile, HubError, VersionConflict, publication_payload
 
 
 def _is_text(b: bytes) -> bool:
@@ -52,9 +52,11 @@ class FakeHub:
             dict(s, groupIds=list(s["groupIds"]), files=[dict(f) for f in s["files"]]) for s in self.skills.values()
         ]
 
-    def upload_skill(self, name, files):
+    def upload_skill(self, name, files, *, expected_version=None):
         self.calls.append(f"upload {name}")
         s = self.by_name(name)
+        if expected_version is not None and (s or {}).get("version") != expected_version:
+            raise VersionConflict("Hub content changed during upload", 409)
         if s is None:
             s = {
                 "id": "s-" + uuid.uuid4().hex[:8],
@@ -90,7 +92,7 @@ class FakeHub:
         if sid not in self.content or path not in self.content[sid]:
             raise HubError("not found", 404)
         b = self.content[sid][path]
-        if not _is_text(b):
+        if len(b) > 512 * 1024 or not _is_text(b):
             raise BinaryFile(path)
         return b
 

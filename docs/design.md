@@ -70,11 +70,11 @@ daemon cycles, so half-written edits are not published.
 
 ## Hub API facts this relies on (verified 2026-12)
 
-- `GET /api/skills` returns every skill with `groupIds` and per-file `sha256:` digests.
+- `GET /api/skills` returns visible skills with `groupIds` and per-file `sha256:` digests.
 - `POST /api/skills` (multipart field `archive`, zip with a top-level `<name>/` dir) replaces a
   same-name skill in place: same id, publication kept, removed files disappear.
 - New skills start unpublished; `PUT /api/skills/:id` needs the full publication body.
-- `GET /api/skills/:id/file?path=` serves text files only.
+- `GET /api/skills/:id/file?path=` serves text or PNG/JPEG previews up to 512 KiB on v1.4.2.
 - Skills are exposed to MCP clients only on group routes `/mcp/<group>` (not on `/mcp`), as
   `mcphub_list_skills` / `mcphub_get_skill` / `mcphub_get_skill_file` tools, depending on the
   group's `skillsDelivery`.
@@ -95,3 +95,94 @@ daemon cycles, so half-written edits are not published.
 - Managing MCP servers themselves (use the MCPHub UI; groups decide what each project sees).
 - Line-level merges of skill files.
 - Windows service integration.
+
+## Sync safety and recovery
+
+During a preview, the store reads pending imports from the view directories. It evaluates
+membership against the initial Hub listing and projects the result into the catalog used by
+other views. A real run refreshes Hub metadata before applying membership changes. Requests
+for the same skill are combined. A pending publication wins over a simultaneous removal of
+the same group. A single Hub update can represent several group actions.
+
+Read the operation log as well as the final count. Link creation, copies and instruction
+updates can appear only in the log. A preview cannot predict concurrent changes, write errors
+or subsequent daemon cycles. File writes are individually atomic. A cycle can partially succeed.
+
+| Sync exit | Meaning | Response |
+| --- | --- | --- |
+| 0 | No tracked failure or block | Review warnings, including skipped views. |
+| 1 | Command error, such as invalid configuration | Fix the reported cause before retrying. |
+| 2 | An individual operation failed, including backup verification | Inspect stderr. Other skills may have changed. |
+| 3 | Actions blocked by deletion limits, upload checks or a name collision | Resolve the cause and preview again. |
+
+Failures take precedence over blocks. A digest mismatch aborts the affected download before
+writing its files. Retry when other editors have finished. For an incomplete deletion backup,
+pause the daemon before repair. Restore the original link or project directory to cancel the
+deletion. Find the matching binary on another machine or through the Hub UI. Keep an independent
+copy. A real deletion verifies the saved bytes under `backups/<stamp>-deleted-hub/hub/<skill>/`.
+Neither a higher deletion limit nor forced upload substitutes for a complete backup.
+
+For JSON and editable TOML client files, all group edits for a client are validated in memory.
+A changed existing file is copied once to `backups/<stamp>-client-config/` before replacement.
+Compare that copy with the current file before restoring it to avoid losing later manual edits.
+
+## MCPHub v1.4.2 compatibility
+
+Reviewed against the [v1.4.2 release](https://github.com/samanhappy/mcphub/releases/tag/v1.4.2)
+on 2026-12-27 using the upstream [controller](https://github.com/samanhappy/mcphub/blob/v1.4.2/src/controllers/hostedSkillController.ts),
+[catalog](https://github.com/samanhappy/mcphub/blob/v1.4.2/src/services/hostedSkillCatalog.ts)
+and [types](https://github.com/samanhappy/mcphub/blob/v1.4.2/src/types/hostedSkill.ts).
+The hosted skill controller matched upstream commit d33ed8c6. This is a source and offline
+contract check. Run `smsync doctor` to identify the deployed version.
+
+- Existing uploads send the listed 64-character content hash as multipart `expectedVersion`
+  when present. A 409 with code `SKILL_VERSION_CONFLICT` persists a per-name pause in store
+  state. The next run blocks automatic upload until contents match or the operator explicitly
+  overrides it. A new upload without a listed version, publication changes and deletion have
+  no such condition. Older servers may ignore or reject the field. No unguarded retry is made.
+- `smsync history NAME --hub -n 5` reads `GET /api/skills/:id/revisions` (skill.manage).
+  The current revision comes first, followed by up to ten retained revisions. Local Git
+  restoration requires a Git commit. Revision previews have the same limits as live previews.
+- A file larger than 512 KiB yields `too-large`. Smaller unsupported binaries yield `binary`.
+  Both follow the missing-file safeguards. A missing or mismatched SKILL.md aborts the download.
+- Null or malformed lists stop reconciliation. Valid empty arrays are meaningful. Non-admin
+  users may see only some group IDs. Check full membership before deleting shared skills.
+
+## Edits during sync
+
+Planning keeps the actual local hashes separate from the comparison map that substitutes
+unavailable Hub file digests. Uploads verify the final payload against those original hashes.
+Downloads recheck local files after fetching the remote bytes. A concurrent edit during a
+download or a tracked project copy update follows the same pause mechanism as a Hub 409.
+After comparing both copies, preview with `smsync sync --dry-run --resume NAME`. An actual
+retry runs the normal merge rules and keeps binary checks. The flag does not narrow the
+scope to NAME. Use it only after reviewing the full plan.
+
+Deletion requests are checked after all views have ingested edits. An edit since the store
+baseline cancels a stale removal and allows the view to be restored. Permanent deletion
+requires an additional Hub listing after backup. This reduces the race window. A change
+between the last read and DELETE remains possible without a conditional Hub endpoint.
+
+## Interrupted file transfers
+
+Before replacing files, persist the destination's previous and intended file hashes in the
+existing atomic state file. Store downloads include the Hub ID, imports include the source
+view key, and copies live in the destination view's state. Old state files default to empty
+recovery maps. File contents stay out of these maps. After the write, compare the destination
+with the target and clear the entry alongside the updated baseline. A restart between writing
+the last file and saving the baseline can safely repeat the transfer.
+
+For each path, a digest equal to either side (including absence) is consistent with a partial
+write. An unexpected digest pauses recovery. A retry reads the current source. Review before
+using `--resume NAME`, which backs up unexpected destination edits and can replace them.
+
+- `recovery.downloads` lists Hub → store transfers. The original Hub ID must remain visible.
+- `recovery.imports` maps each skill to its source view key. A run without that view cannot
+  publish the partial store directory.
+- `views[].copies` lists store → view transfers excluded from normal change ingestion.
+- `recovery.paused` lists concurrent edits recorded separately from incomplete transfers.
+
+These fields come from `smsync status --json`, which also reports local paths and group names.
+The report reads local state and service status. It does not probe the Hub or prove remote
+consistency. Recovery covers in-place file transfers. Directory moves, removals, service
+configuration and remote operations do not participate in a single transaction.

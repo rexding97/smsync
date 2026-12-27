@@ -81,10 +81,10 @@ class Machine:
             self.syncer.adopt_runtime(old)
         return self.syncer
 
-    def sync(self, debounce=False, dry=False, keep=False, force=None):
+    def sync(self, debounce=False, dry=False, keep=False, force=None, resume=None):
         s = self.syncer if (keep and self.syncer) else self.new_syncer(debounce, dry, force)
         with redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
-            acts = s.cycle()
+            acts = s.cycle(resume=resume)
         self.last_out, self.last_err = out.getvalue(), err.getvalue()
         return [(a.kind, a.name) for a in acts]
 
@@ -119,6 +119,374 @@ class Base(unittest.TestCase):
 
 
 class PersonalViewTests(Base):
+    def test_project_recovery_preview_is_read_only_and_preserves_new_edits(self):
+        view = self.b.project("app", ["common"])
+        self.a.write("alpha", extra={"notes": "old"})
+        self.a.sync()
+        self.b.sync()
+        self.a.write("alpha", "new", extra={"notes": "new"})
+        self.a.sync()
+        self.interrupt_write(view.dir / "alpha/notes")
+        self.b.write("alpha", "manual fix", view=view)
+        self.b.sync()
+        self.assertIn("--resume alpha", self.b.last_err)
+
+        def snapshot():
+            return {p: p.read_bytes() for p in self.b.root.rglob("*") if p.is_file()}
+
+        before = snapshot()
+        self.b.sync(dry=True, resume={"alpha"})
+        self.assertIn("RECOVER alpha", self.b.last_out)
+        self.assertEqual(snapshot(), before)
+        self.assertIn("new", self.hub_text("alpha"))
+        self.b.sync(resume={"alpha"})
+        self.assertTrue(self.backups(self.b, "manual fix"))
+        self.assertIn("new", self.b.read("alpha", view=view))
+        self.assertEqual(self.b.sync(), [])
+
+    def test_project_copy_io_error_recovers_in_same_daemon(self):
+        from unittest.mock import patch
+
+        view = self.b.project("app", ["common"])
+        self.a.write("alpha", extra={"notes": "new"})
+        self.a.write("beta")
+        self.a.sync()
+        replace = os.replace
+
+        def disk_error(src, dst):
+            if dst == view.dir / "alpha/notes":
+                raise OSError("simulated I/O error")
+            return replace(src, dst)
+
+        with patch("os.replace", disk_error):
+            self.b.sync()
+        self.assertIn("simulated I/O error", self.b.last_err)
+        self.assertIn("v1", self.b.read("beta", view=view))
+        self.b.sync(keep=True)
+        self.assertEqual(self.b.read("alpha", "notes", view=view), "new")
+        self.assertEqual(self.b.sync(), [])
+
+    def test_interrupted_download_with_later_edits_waits_for_review(self):
+        self.a.write("alpha", extra={"notes": "old"})
+        self.a.sync()
+        self.b.sync()
+        self.a.write("alpha", "new", extra={"notes": "new"})
+        self.a.sync()
+        self.interrupt_write(self.b.store / "alpha/notes")
+        self.b.write("alpha", "edited after crash")
+        self.b.write("beta")
+        self.assertEqual(self.b.sync(), [("upload-new", "beta")])
+        self.assertIn("--resume alpha", self.b.last_err)
+        self.assertIn("edited after crash", self.b.read("alpha"))
+        self.assertEqual(self.b.sync(dry=True, resume={"alpha"}), [("download", "alpha")])
+        self.assertEqual(self.b.sync(), [])
+        self.assertEqual(self.b.sync(resume={"alpha"}), [("download", "alpha")])
+        self.assertTrue(self.backups(self.b, "edited after crash"))
+        self.assertEqual(self.b.read("alpha", "notes"), "new")
+        self.assertEqual(self.hub_text("alpha", "notes"), "new")
+
+    def test_interrupted_ingest_is_never_uploaded_by_another_scope(self):
+        view = self.b.project("app", ["common"])
+        self.a.write("alpha", extra={"notes": "old"})
+        self.a.sync()
+        self.b.sync()
+        self.b.write("alpha", "new", extra={"notes": "new"}, view=view)
+        self.interrupt_write(self.b.store / "alpha/notes")
+        syncer = self.b.new_syncer()
+        syncer.only = {"global"}
+        self.assertEqual(self.b.sync(keep=True), [])
+        self.assertIn("interrupted import", self.b.last_err)
+        self.assertIn("v1", self.hub_text("alpha"))
+        self.assertEqual(self.b.sync(), [("upload", "alpha")])
+        self.assertEqual(self.hub_text("alpha", "notes"), "new")
+        self.assertEqual(self.b.sync(), [])
+
+    def test_project_copy_interruption_does_not_republish_old_files(self):
+        view = self.b.project("app", ["common"])
+        self.a.write("alpha", extra={"notes": "old"})
+        self.a.sync()
+        self.b.sync()
+        self.a.write("alpha", "new", extra={"notes": "new"})
+        self.a.sync()
+        self.interrupt_write(view.dir / "alpha/notes")
+        self.assertEqual(self.b.read("alpha", "notes", view=view), "old")
+        self.b.sync()
+        self.assertEqual(self.hub_text("alpha", "notes"), "new")
+        self.assertEqual(self.b.read("alpha", "notes", view=view), "new")
+        self.assertEqual(self.b.sync(), [])
+
+    def test_restart_after_partial_download_never_uploads_mixed_files(self):
+        self.a.write("alpha", extra={"notes": "old"})
+        self.a.sync()
+        self.b.sync()
+        self.a.write("alpha", "new", extra={"notes": "new"})
+        self.a.sync()
+        self.interrupt_write(self.b.store / "alpha/notes")
+        self.assertIn("new", self.b.read("alpha"))
+        self.assertEqual(self.b.read("alpha", "notes"), "old")
+        self.assertEqual(self.b.sync(dry=True), [("download", "alpha")])
+        self.assertEqual(self.b.read("alpha", "notes"), "old")
+        self.assertEqual(self.b.sync(), [("download", "alpha")])
+        self.assertEqual(self.hub_text("alpha", "notes"), "new")
+        self.assertEqual(self.b.read("alpha", "notes"), "new")
+        self.assertEqual(self.b.sync(), [])
+
+    def interrupt_write(self, target):
+        from unittest.mock import patch
+
+        replace = os.replace
+
+        def interrupt(src, dst):
+            if dst == target:
+                raise KeyboardInterrupt
+            return replace(src, dst)
+
+        with patch("os.replace", interrupt), self.assertRaises(KeyboardInterrupt):
+            self.b.sync()
+
+    def test_late_project_edit_survives_materialization(self):
+        from unittest.mock import patch
+
+        view = self.b.project("app", ["common"])
+        self.a.write("alpha")
+        self.a.sync()
+        self.b.sync()
+        self.a.write("alpha", "remote")
+        self.a.sync()
+        fetch = self.hub.get_file
+
+        def edit(sid, path):
+            self.b.write("alpha", "local", view=view)
+            return fetch(sid, path)
+
+        with patch.object(self.hub, "get_file", edit):
+            self.b.sync()
+        self.assertIn("local", self.b.read("alpha", view=view))
+        self.assertIn("remote", self.hub_text("alpha"))
+        self.b.sync()
+        self.assertIn("remote", self.hub_text("alpha"))
+        self.assertIn("--resume", self.b.last_err)
+
+    def test_upload_rechecks_local_snapshot_after_reading_hub(self):
+        from unittest.mock import patch
+
+        self.a.write("alpha", extra={"note": "old"})
+        self.a.sync()
+        (self.a.dir / "alpha/note").unlink()
+        fetch = self.hub.get_file
+
+        def edit(sid, path):
+            self.a.write("alpha", "not-ready")
+            return fetch(sid, path)
+
+        with patch.object(self.hub, "get_file", edit):
+            self.assertEqual(self.a.sync(), [])
+        self.assertIn("changed before upload", self.a.last_err)
+        self.assertIn("v1", self.hub_text("alpha"))
+        self.assertEqual(self.hub_text("alpha", "note"), "old")
+
+    def test_concurrent_binary_changes_do_not_lose_unavailable_hub_version(self):
+        self.a.write("alpha", extra={"data.bin": b"\x00base"})
+        self.a.sync()
+        self.hub.upload_skill(
+            "alpha",
+            {
+                "SKILL.md": SK.format(n="alpha", body="remote").encode(),
+                "data.bin": b"\x00remote",
+            },
+        )
+        self.a.write("alpha", "local", extra={"data.bin": b"\x00local"})
+        self.assertEqual(self.a.sync(), [])
+        self.assertIn("data.bin", self.a.last_err)
+        self.assertIn("remote", self.hub_text("alpha"))
+        self.assertEqual((self.a.dir / "alpha/data.bin").read_bytes(), b"\x00local")
+
+    def test_local_edit_during_download_is_preserved(self):
+        from unittest.mock import patch
+
+        self.a.write("alpha")
+        self.a.sync()
+        self.b.sync()
+        self.a.write("alpha", "remote")
+        self.a.sync()
+        fetch = self.hub.get_file
+
+        def edit(sid, path):
+            self.b.write("alpha", "in-progress")
+            return fetch(sid, path)
+
+        with patch.object(self.hub, "get_file", edit):
+            self.assertEqual(self.b.sync(), [])
+        self.assertIn("changed during download", self.b.last_err)
+        self.assertIn("in-progress", self.b.read("alpha"))
+        self.assertIn("remote", self.hub_text("alpha"))
+        self.assertEqual(self.b.sync(), [])
+        self.assertIn("remote", self.hub_text("alpha"))
+
+    def test_new_membership_during_backup_prevents_permanent_delete(self):
+        from unittest.mock import patch
+
+        other = self.hub.add_group("other")
+        self.a.write("alpha")
+        self.a.sync()
+        (self.a.dir / "alpha").unlink()
+        fetch = self.hub.get_file
+
+        def concurrent_share(sid, path):
+            content = fetch(sid, path)
+            self.hub.set_publication(self.hub.by_name("alpha"), groupIds=[self.g["id"], other["id"]])
+            return content
+
+        with patch.object(self.hub, "get_file", concurrent_share):
+            self.assertEqual(self.a.sync(), [])
+        self.assertIn("changed during backup", self.a.last_err)
+        self.assertIsNotNone(self.hub.by_name("alpha"))
+        self.assertEqual(self.a.sync(), [("unpublish", "alpha")])
+        self.assertEqual(self.hub.by_name("alpha")["groupIds"], [other["id"]])
+
+    def test_remote_edit_cancels_stale_view_deletion(self):
+        self.a.write("alpha")
+        self.a.sync()
+        self.b.sync()
+        (self.b.dir / "alpha").unlink()
+        self.a.write("alpha", "updated")
+        self.a.sync()
+        for dry in (True, False):
+            self.assertEqual(self.b.sync(dry=dry), [("download", "alpha")])
+            self.assertIn("deletion cancelled", self.b.last_err)
+        self.assertIn("updated", self.b.read("alpha"))
+        self.assertEqual(self.b.sync(), [])
+        self.assertIn("updated", self.hub_text("alpha"))
+
+    def test_oversized_entrypoint_does_not_create_broken_store(self):
+        self.a.write("alpha", "a" * (512 * 1024))
+        self.a.sync()
+        self.assertEqual(self.b.sync(), [])
+        self.assertIn("SKILL.md", self.b.last_err)
+        self.assertFalse((self.b.store / "alpha").exists())
+        self.a.write("alpha", "small")
+        self.a.sync()
+        self.assertEqual(self.b.sync(), [("download", "alpha")])
+
+    def test_concurrent_hub_edit_survives_upload_and_next_cycle(self):
+        from unittest.mock import patch
+
+        self.a.write("alpha")
+        self.a.sync()
+        self.a.write("alpha", "local")
+        upload = self.hub.upload_skill
+
+        def race(name, files, **kwargs):
+            upload(name, {"SKILL.md": SK.format(n=name, body="remote").encode()})
+            return upload(name, files, **kwargs)
+
+        with patch.object(self.hub, "upload_skill", race):
+            self.assertEqual(self.a.sync(), [])
+        self.assertIn("changed", self.a.last_err)
+        self.assertEqual(self.a.sync(), [])
+        self.assertIn("remote", self.hub_text("alpha"))
+        self.assertIn("local", self.a.read("alpha"))
+        self.assertIn("--resume", self.a.last_err)
+        self.assertEqual(self.a.sync(dry=True, resume={"alpha"}), [("conflict", "alpha")])
+        self.assertEqual(self.a.sync(), [])
+        self.assertEqual(self.a.sync(resume={"alpha"}), [("conflict", "alpha")])
+        self.assertIn("local", self.hub_text("alpha"))
+        self.assertTrue(self.backups(self.a, "remote"))
+        self.assertEqual(self.a.sync(), [])
+
+    def test_delete_preview_when_store_state_needs_rebuilding(self):
+        self.a.write("alpha")
+        self.a.sync()
+        (self.a.state / "state/store.json").unlink()
+        (self.a.dir / "alpha").unlink()
+        preview = self.a.sync(dry=True)
+        self.assertIn("DELETE HUB alpha", self.a.last_out)
+        self.assertEqual(self.a.sync(), preview)
+
+    def test_delete_preview_includes_other_project_removal(self):
+        view = self.a.project("app", ["common"])
+        self.a.write("alpha")
+        self.a.sync()
+        (self.a.dir / "alpha").unlink()
+        preview = self.a.sync(dry=True)
+        self.assertTrue((view.dir / "alpha").exists())
+        self.assertIn(("remove", "alpha"), preview)
+        self.assertEqual(self.a.sync(), preview)
+
+    def test_failed_redownload_keeps_existing_view(self):
+        self.a.write("alpha")
+        self.a.sync()
+        self.b.sync()
+        (self.b.store / "alpha" / "SKILL.md").unlink()
+        (self.b.store / "alpha").rmdir()
+        self.hub.content.clear()
+        self.b.sync()
+        self.assertTrue((self.b.dir / "alpha").is_symlink())
+        self.assertIn("download alpha failed", self.b.last_err)
+
+    def test_download_mismatch_keeps_previous_version(self):
+        self.a.write("alpha")
+        self.a.sync()
+        self.b.sync()
+        self.a.write("alpha", "v2")
+        self.a.sync()
+        files = self.hub.content[self.hub.by_name("alpha")["id"]]
+        original = files["SKILL.md"]
+        files["SKILL.md"] = b"changed during read"
+        self.assertEqual(self.b.sync(), [])
+        self.assertIn("digest mismatch", self.b.last_err)
+        self.assertIn("v1", self.b.read("alpha"))
+        files["SKILL.md"] = original
+        self.assertEqual(self.b.sync(), [("download", "alpha")])
+        self.assertIn("v2", self.b.read("alpha"))
+
+    def test_exclude_after_sync_is_local_only(self):
+        self.a.write("alpha")
+        self.a.sync()
+        self.a.personal.exclude = ["alpha"]
+        self.a.sync()
+        self.assertFalse(os.path.lexists(self.a.dir / "alpha"))
+        self.assertFalse(os.path.lexists(self.a.links / "alpha"))
+        self.a.sync()
+        self.assertIsNotNone(self.hub.by_name("alpha"))
+        self.a.personal.exclude = []
+        self.a.sync()
+        (self.a.dir / "alpha").unlink()
+        self.a.personal.exclude = ["alpha"]
+        self.a.sync()
+        self.assertIsNotNone(self.hub.by_name("alpha"))
+
+    def test_remove_two_groups_together(self):
+        other = self.hub.add_group("other")
+        v = self.a.project("app", ["other"])
+        self.a.write("alpha")
+        self.a.sync()
+        self.hub.set_publication(self.hub.by_name("alpha"), groupIds=[self.g["id"], other["id"]])
+        self.a.sync()
+        (self.a.dir / "alpha").unlink()
+        (v.dir / "alpha" / "SKILL.md").unlink()
+        (v.dir / "alpha").rmdir()
+        self.a.sync(dry=True)
+        self.assertIn("DELETE HUB alpha", self.a.last_out)
+        self.a.sync()
+        self.assertIsNone(self.hub.by_name("alpha"))
+
+    def test_delete_needs_complete_backup(self):
+        self.a.write("alpha", extra={"data.bin": b"\x00"})
+        self.a.sync()
+        self.b.sync()
+        (self.b.dir / "alpha").unlink()
+        for dry in (True, False):
+            self.assertEqual(self.b.sync(dry=dry), [])
+            self.assertIn("incomplete backup", self.b.last_err)
+            self.assertIsNotNone(self.hub.by_name("alpha"))
+        (self.b.store / "alpha" / "data.bin").write_bytes(b"\x00")
+        self.b.sync()
+        self.assertIsNone(self.hub.by_name("alpha"))
+        self.assertEqual(
+            next((self.b.state / "backups").glob("*-deleted-hub/hub/alpha/data.bin")).read_bytes(), b"\x00"
+        )
+
     def test_new_skill_moves_into_store_and_publishes(self):
         self.a.write("alpha", extra={"scripts/run.sh": "#!/bin/sh\necho hi\n"})
         acts = self.a.sync()
@@ -208,6 +576,9 @@ class PersonalViewTests(Base):
         self.a.write("alpha")
         self.a.sync()
         os.unlink(self.a.dir / "alpha")
+        self.assertEqual(self.a.sync(dry=True), [("unpublish", "alpha")])
+        self.assertIn("DELETE HUB alpha", self.a.last_out)
+        self.assertIsNotNone(self.hub.by_name("alpha"))
         self.assertEqual(self.a.sync(), [("unpublish", "alpha")])
         self.assertIsNone(self.hub.by_name("alpha"))
         self.assertFalse((self.a.store / "alpha").exists())
@@ -336,7 +707,7 @@ class PersonalViewTests(Base):
 
     def test_dry_run_changes_nothing(self):
         self.a.write("alpha")
-        self.a.sync(dry=True)
+        self.assertEqual(self.a.sync(dry=True), [("upload-new", "alpha")])
         self.assertEqual(self.hub.skills, {})
         self.assertFalse((self.a.dir / "alpha").is_symlink())
         self.assertFalse((self.a.state / "state").exists())

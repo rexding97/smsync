@@ -41,6 +41,7 @@ the user, show the `--dry-run` output first and pass `--yes` only after they agr
   `smsync login` prompt themselves (or pipe it with `--password-stdin` only if they insist).
 - Always run `smsync sync --dry-run` and show the plan before the first real sync on a machine
   or project, and before anything that deletes.
+- Treat `DELETE HUB` as permanent deletion. Check stderr on sync exit 2 (failed) or 3 (blocked). Other skills may already have changed.
 - Do not raise `max_delete` or pass `--max-delete` unless the user confirms the deletions.
 - `credentials.json` and `~/.config/smsync/env` must stay mode 600 and out of git.
 
@@ -117,6 +118,8 @@ get `smsync-<group>` entries).
 - Move a skill out of the personal view: `smsync skill groups <skill> --remove common`.
 - Edits made in the MCPHub web UI come back down automatically.
 - `smsync status`, `smsync doctor`, `smsync skill list`, `smsync group list`, `smsync project list`.
+- `smsync history NAME --hub -n 5` lists Hub revisions, newest first. Requires skill management
+  permission. Never pass a Hub revision number to the local Git restore command.
 - History: `smsync history [skill] [-p]` (who changed what, from which host);
   `smsync restore <skill> <rev>` rolls a skill back everywhere (the next sync uploads it).
 
@@ -129,12 +132,17 @@ get `smsync-<group>` entries).
 | `comes from group(s) [...] ... restoring it` | You deleted a skill that comes from a shared group. Add it to `exclude` in that view's config, or remove it from the group. |
 | `... is missing but N skills were synced into it` | The view directory disappeared. Restore it; smsync never reads that as "delete everything". |
 | `SKILL.md 'name' ... must equal the directory name` | Fix the frontmatter `name:` or rename the directory. |
-| `binary files exist only on the hub` | The hub API does not serve binary file content; copy the file into the skill dir, then sync. |
+| `preview unavailable` | v1.4.2 previews text and PNG/JPEG up to 512 KiB. Recover matching files from another copy. |
+| `RECOVER` or interrupted transfer | Check `smsync status --json` and preview with the original view in scope. Preserve later edits separately. Resuming can replace destination files from the current source. |
+| `concurrent edit` | Compare local and Hub copies. Preview with `smsync sync --dry-run --resume NAME`. Keep binary safeguards enabled. |
+| `deletion cancelled` | An edit conflicted with a deletion. Review the restored view before deleting again. |
 | `group ... does not exist` | `smsync group create <name>` |
 | Client cannot connect / 401 on `/mcp/<group>` | `smsync key ensure`, then a new shell (`echo ${SMSYNC_MCP_TOKEN:+set}`), then restart the client. |
 | `another smsync sync/daemon is running` | The service holds the lock; use `smsync service status` or stop it before manual runs. |
 | Wrong edit / want an old version | `smsync history <skill> -p`, then `smsync restore <skill> <rev>` |
-| Lost local files | `~/.local/share/smsync/backups/<time>-<reason>/` holds every overwritten or deleted copy. |
+| `incomplete backup` | Permanent deletion stopped. Restore the deleted view entry to cancel. Check other machines for matching binaries before retrying. |
+| `digest mismatch` | The downloaded bytes differ from the listing. Wait for edits to finish, then preview again. |
+| Lost local files | Check `~/.local/share/smsync/backups/<time>-<reason>/` and `smsync history`. |
 | Start over on a machine | stop the service, delete `~/.local/share/smsync/state/` and `store/`, run `smsync sync` (hub wins, local copies backed up). |
 
 Logs: `journalctl --user -u smsync` (Linux) or `~/.local/share/smsync/logs/smsync.log` (macOS).

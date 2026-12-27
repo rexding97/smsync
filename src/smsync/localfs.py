@@ -36,6 +36,15 @@ def frontmatter_name(text: str) -> str | None:
     return None
 
 
+def interrupted_edit(record: dict, current: dict[str, str]) -> bool:
+    """A partially applied write can contain only old or intended values, including absence."""
+    before, target = record["before"], record["target"]
+    return any(
+        current.get(path) not in (before.get(path), target.get(path))
+        for path in current.keys() | before.keys() | target.keys()
+    )
+
+
 class SkillDir:
     def __init__(self, root: Path, exclude_files: list[str]):
         self.root = root
@@ -58,7 +67,7 @@ class SkillDir:
 
     def names(self) -> list[str]:
         """Directories that are valid skills (valid name + SKILL.md)."""
-        return [n for n in self.dirs() if valid_name(n) and (self.root / n / "SKILL.md").is_file()]
+        return [n for n in self.dirs() if valid_name(n) and (self.path(n) / "SKILL.md").is_file()]
 
     def files(self, name: str) -> list[str]:
         root = self.path(name)

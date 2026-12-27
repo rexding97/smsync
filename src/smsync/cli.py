@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import getpass
+import json
 import os
 import socket
 import sys
@@ -167,11 +168,14 @@ def cmd_sync(a) -> int:
     lock = None if a.dry_run else _lock()
     hub = _hub(cfg)
     s = _syncer(cfg, hub, dry_run=a.dry_run, debounce=False, force_upload=set(a.force_upload or []), only=only)
-    acts = s.cycle()
+    acts = s.cycle(resume=set(a.resume or []))
     if not a.dry_run:
         _auto_key_scope(hub, [vs.v for vs in s.views], {})
     log(("planned" if a.dry_run else "done") + f": {len(acts)} change(s), {len(s.views)} view(s)")
     del lock
+    if s.store.failed or s.store.blocked:
+        warn(f"sync incomplete: {len(s.store.failed)} failed, {len(s.store.blocked)} blocked")
+        return 2 if s.store.failed else 3
     return 0
 
 
@@ -219,18 +223,63 @@ def cmd_daemon(a) -> int:
 def cmd_status(a) -> int:
     cfg = load_user_config()
     creds = resolve_credentials()
-    print(f"hub:      {cfg.hub_url}")
-    print(f"auth:     {'api key' if creds.api_key else 'password' if creds.password else 'NOT LOGGED IN'}")
-    print(f"service:  {service.status()}")
-    st = read_json(data_dir() / "state" / "store.json", {}) or {}
-    print(f"store:    {cfg.store_dir} ({len(st.get('skills', {}))} skills synced)")
+    state = data_dir() / "state"
+    st = read_json(state / "store.json", {}) or {}
+    recovery = {
+        "downloads": sorted(st.get("downloads", {})),
+        "imports": {name: entry["view"] for name, entry in st.get("imports", {}).items()},
+        "paused": sorted(st.get("races", {})),
+    }
+    views = []
     for v in _views(cfg):
-        vst = read_json(data_dir() / "state" / f"view-{v.key}.json", {}) or {}
-        print(f"view:     {v.label}")
-        print(
-            f"          dir={v.dir} groups={','.join(v.groups)} mode={v.mode} {v.materialize} "
-            f"skills={len(vst.get('skills', {}))}"
+        vst = read_json(state / f"view-{v.key}.json", {}) or {}
+        views.append(
+            {
+                "key": v.key,
+                "label": v.label,
+                "dir": str(v.dir),
+                "groups": v.groups,
+                "mode": v.mode,
+                "materialize": v.materialize,
+                "skills": len(vst.get("skills", {})),
+                "copies": sorted(vst.get("copies", {})),
+            }
         )
+    auth = "api key" if creds.api_key else "password" if creds.password else "NOT LOGGED IN"
+    daemon = service.status()
+    count = len(st.get("skills", {}))
+    if a.json:
+        print(
+            json.dumps(
+                {
+                    "hub": cfg.hub_url,
+                    "auth": auth,
+                    "service": daemon,
+                    "store": {"dir": str(cfg.store_dir), "skills": count},
+                    "recovery": recovery,
+                    "views": views,
+                },
+                ensure_ascii=False,
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    print(f"hub:      {cfg.hub_url}")
+    print(f"auth:     {auth}")
+    print(f"service:  {daemon}")
+    print(f"store:    {cfg.store_dir} ({count} skills synced)")
+    for kind, entries in recovery.items():
+        if entries:
+            print(f"          {kind}: {', '.join(sorted(entries))}")
+    for view in views:
+        print(f"view:     {view['label']}")
+        print(
+            f"          dir={view['dir']} groups={','.join(view['groups'])} mode={view['mode']} "
+            f"{view['materialize']} skills={view['skills']}"
+        )
+        if view["copies"]:
+            print(f"          interrupted copies: {', '.join(view['copies'])}")
     return 0
 
 
@@ -546,6 +595,21 @@ def cmd_history(a) -> int:
     cfg = load_user_config()
     if a.skill and not valid_name(a.skill):
         raise SmsyncError(f"invalid skill name {a.skill!r}")
+    if a.hub:
+        if not a.skill or a.patch or a.n < 1:
+            raise SmsyncError("use history NAME --hub [-n N] with N > 0; -p is for local Git history")
+        hub = _hub(cfg)
+        matches = [s for s in hub.list_skills() if s["name"] == a.skill]
+        if len(matches) != 1:
+            raise SmsyncError(f"expected one visible Hub skill named {a.skill!r}, found {len(matches)}")
+        revisions = hub.list_revisions(matches[0]["id"])
+        for rev in revisions[: a.n]:
+            actor = (rev.get("actor") or {}).get("username") or "-"
+            current = " (current)" if rev.get("current") else ""
+            print(f"r{rev['revision']}{current}  {rev.get('createdAt') or '-'}  {actor}  {rev['version'][:12]}")
+        if not revisions:
+            print("no Hub revisions")
+        return 0
     out = History(cfg.store_dir, cfg.history).log(a.skill, a.patch, a.n)
     print(out.rstrip() if out else "no history yet (it starts with the next sync)")
     return 0
@@ -699,6 +763,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--project", nargs="?", const=".", help="only this project (default: current dir)")
     p.add_argument("--global-only", action="store_true", help="only the personal [global] target")
     p.add_argument(
+        "--resume",
+        action="append",
+        metavar="NAME",
+        help="retry normal sync for a paused skill after reviewing edits (keeps binary safeguards)",
+    )
+    p.add_argument(
         "--force-upload",
         action="append",
         metavar="NAME",
@@ -710,6 +780,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_daemon)
 
     p = sub.add_parser("status", help="show configuration, targets and service state")
+    p.add_argument("--json", action="store_true", help="print machine-readable local status and pending recovery")
     p.set_defaults(fn=cmd_status)
 
     p = sub.add_parser("doctor", help="check configuration, connectivity and keys")
@@ -781,6 +852,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("history", help="version history of the skills in the store")
     p.add_argument("skill", nargs="?", help="only this skill")
+    p.add_argument("--hub", action="store_true", help="list MCPHub revisions for NAME (read-only)")
     p.add_argument("-p", "--patch", action="store_true", help="show the changes")
     p.add_argument("-n", type=int, default=30, help="number of entries (default 30)")
     p.set_defaults(fn=cmd_history)

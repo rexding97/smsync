@@ -32,6 +32,15 @@ class Tmp(unittest.TestCase):
 
 
 class ClientTests(Tmp):
+    def test_multigroup_backup_is_original(self):
+        for client, rel, original in [("claude", ".mcp.json", "{}"), ("codex", ".codex/config.toml", "# custom")]:
+            path = self.root / rel
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(original)
+            clients.write_project(self.root, {client: True}, "https://h", ["one", "two"], "V", "smsync")
+            backups = (self.root / "data/backups").rglob("*__" + path.name)
+            self.assertEqual([p.read_text() for p in backups], [original])
+
     def test_project_configs_reference_env_var_only(self):
         res = clients.write_project(
             self.root,
@@ -317,6 +326,69 @@ class LocalFsTests(Tmp):
 
 
 class CliTests(Tmp):
+    def test_status_lists_interrupted_transfers_without_file_contents(self):
+        write_user_config("https://hub.example", "common")
+        state = self.root / "data/state"
+        state.mkdir(parents=True)
+        (state / "store.json").write_text(
+            json.dumps(
+                {
+                    "downloads": {"alpha": {"before": {"private-file": "digest"}}},
+                    "imports": {"beta": {"view": "global"}},
+                    "races": {"gamma": True},
+                }
+            )
+        )
+        (state / "view-global.json").write_text(json.dumps({"copies": {"delta": {}}}))
+        with mock.patch("smsync.cli.service.status", return_value="active"), redirect_stdout(StringIO()) as out:
+            self.assertEqual(main(["status", "--json"]), 0)
+        status = json.loads(out.getvalue())
+        self.assertEqual(status["recovery"]["downloads"], ["alpha"])
+        self.assertEqual(status["recovery"]["imports"], {"beta": "global"})
+        self.assertEqual(status["recovery"]["paused"], ["gamma"])
+        self.assertEqual(status["views"][0]["copies"], ["delta"])
+        self.assertNotIn("private-file", out.getvalue())
+        with mock.patch("smsync.cli.service.status", return_value="active"), redirect_stdout(StringIO()) as out:
+            self.assertEqual(main(["status"]), 0)
+        for name in ("alpha", "beta", "gamma", "delta"):
+            self.assertIn(name, out.getvalue())
+
+    def test_sync_preview_returns_blocked_on_name_collision(self):
+        from tests.unit.fakehub import FakeHub
+
+        hub = FakeHub()
+        hub.add_group("common")
+        hub.put_skill("alpha", {"SKILL.md": b"remote"})
+        with (
+            mock.patch.dict(os.environ, {"HOME": str(self.root)}),
+            mock.patch("smsync.cli.Hub", return_value=hub),
+            redirect_stdout(StringIO()),
+            mock.patch("sys.stderr", StringIO()) as err,
+        ):
+            write_user_config("https://hub.example", "common")
+            skill = self.root / ".agents/skills/alpha"
+            skill.mkdir(parents=True)
+            (skill / "SKILL.md").write_text("---\nname: alpha\n---\nlocal")
+            self.assertEqual(main(["sync", "--dry-run"]), 3)
+            self.assertIn("1 blocked", err.getvalue())
+
+    def test_sync_failure_exit_code(self):
+        from tests.unit.fakehub import FakeHub
+
+        hub = FakeHub()
+        hub.add_group("common")
+        hub.put_skill("alpha", {"SKILL.md": b"alpha"}, list(hub.groups))
+        hub.content.clear()
+        with (
+            mock.patch.dict(os.environ, {"HOME": str(self.root)}),
+            mock.patch("smsync.cli.Hub", return_value=hub),
+            redirect_stdout(StringIO()),
+            mock.patch("sys.stderr", StringIO()) as err,
+        ):
+            write_user_config("https://hub.example", "common")
+            self.assertEqual(main(["sync"]), 2)
+            self.assertIn("download alpha failed", err.getvalue())
+
     def test_version_and_help(self):
         with redirect_stdout(StringIO()), self.assertRaises(SystemExit) as cm:
             main(["--version"])

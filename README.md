@@ -230,13 +230,33 @@ Every cycle runs three phases:
 - `max_delete` (default 2) stops a cycle from deleting many skills at once, e.g. after an
   accidental `rm -rf`; destructive steps must also be seen in two consecutive daemon cycles.
   `smsync sync --max-delete N` overrides the limit for one run.
-- Every overwritten or deleted copy goes to `~/.local/share/smsync/backups/`.
+- Backups default to `~/.local/share/smsync/backups/`. Permanent Hub deletion requires a verified backup, including matching copies of binaries the Hub cannot serve.
 - History (`history = true`, needs `git`): the store is a git repository. Each cycle commits local
   edits first (`edit NAME`), then what the sync did (`download NAME`, `upload NAME`, ...), with the
   host name. Commits stay local. `smsync history [NAME] [-p]` shows them;
   `smsync restore NAME REV` puts a skill back to an earlier version and the next sync uploads it.
 - View modes: `sync` (both ways) and `pull` (hub -> view only; edits in the view are not
   published and are overwritten, with a backup, when the hub changes), or `off`.
+
+### Preview and recovery
+
+Run `smsync sync --dry-run` and inspect the individual operations. **DELETE HUB** means that
+a non-global skill will lose its last group and its Hub copy will be deleted. To hide it locally,
+leave the files in place and set `exclude = ["skill-name"]` in that view. This removes managed
+links or unmodified project copies without changing membership. A preview reads live data and
+does not lock a revision. Run `smsync sync` with the same scope after checking the plan.
+
+For scripts, `sync` and its preview return 2 for individual operation failures and 3 for blocked
+operations such as exceeding the deletion limit. Other skills can still succeed. Check stderr
+before retrying. See [sync safety and recovery](docs/design.md#sync-safety-and-recovery).
+
+### After an interrupted sync
+
+Check `smsync status` or `smsync status --json`, then run `smsync sync --dry-run`.
+A `RECOVER` line identifies a transfer that stopped midway. Include the original project when
+retrying an import. If files changed after the interruption, save a separate copy and review
+`smsync sync --dry-run --resume NAME`. Resuming can replace the destination from the current
+source after backup. See [recovery directions](docs/design.md#interrupted-file-transfers).
 
 ### Changing groups
 
@@ -302,7 +322,7 @@ Credentials live in `~/.config/smsync/credentials.json` (mode 600). Environment 
 | Command | Purpose |
 | --- | --- |
 | `init`, `login`, `logout` | connect / disconnect this machine |
-| `sync [--dry-run] [--project] [--global-only] [--max-delete N] [--force-upload NAME]` | one sync cycle |
+| `sync [--dry-run] [--project] [--global-only] [--max-delete N] [--resume NAME] [--force-upload NAME]` | one sync cycle |
 | `daemon`, `service install/uninstall/status` | background sync |
 | `project init/add/remove/list` | per-project sync |
 | `group list/create` | MCPHub groups |
@@ -311,15 +331,20 @@ Credentials live in `~/.config/smsync/credentials.json` (mode 600). Environment 
 | `clients write [--project] [--user] [--clients ...] [--dry-run] [--yes]` | write MCP client configs (asks first) |
 | `skill list`, `skill groups NAME --add G --remove G` | inspect / change group membership |
 | `skill install` | install the bundled smsync skill |
+| `history NAME --hub [-n N]` | read MCPHub revision metadata (requires skill management permission) |
 | `history [NAME] [-p] [-n N]`, `restore NAME REV` | version history of the store, roll a skill back |
-| `status`, `doctor` | inspect and diagnose |
+| `status [--json]`, `doctor` | local state and pending recovery, connectivity diagnostics |
 
 ## Limitations
 
 - smsync uses the management API that MCPHub's own web UI uses. It is not a versioned public
   API; tested against MCPHub as of 2026-12. Please open an issue if a newer MCPHub breaks it.
-- The hub does not serve the content of binary files over that API. smsync uploads them, but
-  cannot download them; it warns, and refuses uploads that would delete them on the hub.
+- MCPHub v1.4.2 previews text and PNG/JPEG up to 512 KiB. Other binaries and larger files need
+  matching local copies. See [Hub compatibility](docs/design.md#mcphub-v142-compatibility).
+- When an existing upload races with a Hub edit, the Hub can reject the write. smsync pauses
+  uploads of that skill across restarts. Compare both copies and preview with
+  `smsync sync --dry-run --resume NAME`. Remove `--dry-run` to retry with binary safeguards.
+  Other skills in scope are still synced.
 - Skill names are unique per hub user, and a skill's directory name must equal the `name` in
   its `SKILL.md`.
 - Conflicts are resolved per skill (local wins, hub copy backed up); there is no line-level merge.

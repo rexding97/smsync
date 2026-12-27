@@ -25,7 +25,7 @@ import shutil
 from pathlib import Path
 
 from .config import View
-from .localfs import SkillDir, valid_name
+from .localfs import SkillDir, interrupted_edit, valid_name
 from .store import Action, Intent, Store
 from .util import log, match_any, read_json, sha256_bytes, warn, write_json
 
@@ -42,6 +42,7 @@ class ViewSync:
         self.state = read_json(self.state_path, None) or {}
         self.state.setdefault("skills", {})
         self.state.setdefault("new", [])
+        self.copies: dict[str, dict] = self.state.setdefault("copies", {})
         self.deleting: set[str] = set()  # deletions waiting for the store/hub this cycle
         self.pending_removals: set[str] = set()
         self.warned: dict[str, str] = {}
@@ -107,6 +108,8 @@ class ViewSync:
             names |= set(catalog)
         out = {n for n in names if self.wanted(n) and (self.shows(catalog.get(n)) or n in self.state["new"])}
         for n in self.state["skills"]:  # temporarily broken skills keep their place
+            if not self.wanted(n):
+                continue
             if n in self.store.bad or (self.shows(catalog.get(n)) and self.store.local.path(n).is_dir()):
                 out.add(n)
         return out
@@ -138,21 +141,72 @@ class ViewSync:
         shutil.rmtree(self._path(name))
         self._link(name)
 
-    def _to_store(self, name: str) -> None:
-        """Copy the view's files into the store (the store then uploads them)."""
-        self._log("INGEST", name, "-> store")
+    def _copy(self, name: str, *, into_store: bool) -> bool:
+        """Record the old and intended digests before the first file replacement."""
+        if into_store:
+            source, dest = self.local, self.store.local
+            pending, save = self.store.imports, self.store.save
+            self._log("INGEST", name, "-> store")
+        else:
+            source, dest = self.store.local, self.local
+            pending, save = self.copies, self.save
+            self._log("COPY", name, "<- store")
         if self.dry:
-            return
-        files = self.local.read_all(name)
-        self.store.local.write_skill(name, files)
+            if into_store:
+                self.store.preview_import(name, self._path(name))
+            return True
+        try:
+            files = source.read_all(name)
+            if "SKILL.md" not in files:
+                raise ValueError("source has no SKILL.md")
+            target = {p: sha256_bytes(data) for p, data in files.items()}
+            pending[name] = {"view": self.v.key, "before": dest.scan(name), "target": target}
+            save()
+            dest.write_skill(name, files)
+            if dest.scan(name) != target:
+                raise ValueError("copy verification failed")
+        except (OSError, ValueError) as e:
+            self.store.failed.add(name)
+            warn(f"[{self.label}] copy {name} to {dest.root} failed: {e}")
+            return False
+        del pending[name]
+        if not into_store:
+            self.state["skills"][name] = {"base": target}
+        return True
 
-    def _from_store(self, name: str) -> dict[str, str]:
-        """Copy the store's files into the view. Returns the new view digests."""
-        self._log("COPY", name, "<- store")
-        if self.dry:
-            return {}
-        self.local.write_skill(name, self.store.local.read_all(name))
-        return self.local.scan(name)
+    def _pending(self, name: str) -> bool:
+        return name in self.copies or self._store_unavailable(name)
+
+    def _store_unavailable(self, name: str) -> bool:
+        return name in self.store.failed or name in self.store.downloads or name in self.store.imports
+
+    def recover_imports(self, resume: set[str]) -> None:
+        if self.v.mode != "sync":
+            return
+        for name, record in list(self.store.imports.items()):
+            if record["view"] != self.v.key or not self.wanted(name) or not self._is_real_dir(name):
+                continue
+            if not (self._path(name) / "SKILL.md").is_file():
+                continue
+            source = self.local.scan(name)
+            if source != record["target"] or interrupted_edit(record, self.store.local.scan(name)):
+                if name not in resume:
+                    self._warn_once(
+                        name,
+                        "import-edit",
+                        f"{name}: interrupted import with edits; "
+                        f"review before --resume {name} (backs up store and imports the view)",
+                    )
+                    continue
+                self.store.backup("interrupted-store", name, self.store.local.read_all(name))
+            self._log("RECOVER", name, "interrupted import")
+            if not self._copy(name, into_store=True):
+                continue
+            self.store.imports.pop(name, None)
+            if name not in self.state["skills"] and name not in self.state["new"]:
+                self.state["new"].append(name)
+            self.state["skills"][name] = {"base": source}
+            self.save()
 
     def _intent(self, kind: str, name: str) -> Intent:
         return Intent(kind, name, self.primary_id, self.v.primary, self.v.label)
@@ -167,7 +221,7 @@ class ViewSync:
         new = self.state["new"]
 
         for name in self.local.dirs():
-            if not self.wanted(name) or not self._is_real_dir(name):
+            if self._pending(name) or not self.wanted(name) or not self._is_real_dir(name):
                 continue
             if not (self._path(name) / "SKILL.md").is_file():
                 self._warn_once(name, "nodir", f"{self._path(name)}: not a valid skill (no SKILL.md); left alone")
@@ -188,20 +242,25 @@ class ViewSync:
                     else:
                         self._log("EDIT", name, "(a real directory replaced the link; it wins)")
                         self.store.backup("replaced-store", name, self.store.local.read_all(name))
-                        self._to_store(name)
+                        if not self._copy(name, into_store=True):
+                            continue
                         self._replace_with_link(name)
                     skills[name] = {}
                 elif name in catalog:
                     if self.local.scan(name) == self.store.hub_map(catalog[name]):
                         self._log("ADOPT", name, "(identical to the hub; moving it into the store)")
-                        if not self.dry:
+                        if self.dry:
+                            self.store.preview_import(name, self._path(name))
+                        else:
                             shutil.move(str(self._path(name)), str(self.store.local.path(name)))
                             self._link(name)
                         skills[name] = {}
                     # else: wait until the store downloaded it, then first contact
                 elif sync:
                     self._log("NEW", name, f"(moving into the store, publishing to {self.v.primary})")
-                    if not self.dry:
+                    if self.dry:
+                        self.store.preview_import(name, self._path(name))
+                    else:
                         self.store.local.root.mkdir(parents=True, exist_ok=True)
                         shutil.move(str(self._path(name)), str(self.store.local.path(name)))
                         self._link(name)
@@ -216,7 +275,8 @@ class ViewSync:
                     if in_store or name in catalog:
                         continue  # first contact is resolved by materialize (store wins)
                     self._log("NEW", name, f"(publishing to {self.v.primary})")
-                    self._to_store(name)
+                    if not self._copy(name, into_store=True):
+                        continue
                     skills[name] = {"base": V}
                     if name not in new:
                         new.append(name)
@@ -227,21 +287,26 @@ class ViewSync:
                 S = self.store.local.scan(name) if in_store else None
                 if S is None:
                     self._log("EDIT", name, f"(edited after it left the store; publishing to {self.v.primary})")
-                    self._to_store(name)
+                    if not self._copy(name, into_store=True):
+                        continue
                     if name not in new:
                         new.append(name)
                 elif S == V:
                     pass
                 elif Bv == S:
-                    self._to_store(name)
+                    if not self._copy(name, into_store=True):
+                        continue
                 else:
                     self._log("CONFLICT", name, "(view and store both changed; view wins, backing up the store copy)")
                     self.store.backup("replaced-store", name, self.store.local.read_all(name))
-                    self._to_store(name)
+                    if not self._copy(name, into_store=True):
+                        continue
                 st["base"] = V
 
         # deletions: in our state but gone from the view
         for name in sorted(skills):
+            if self._pending(name) or not self.wanted(name):
+                continue
             if os.path.lexists(self._path(name)):
                 continue
             if name in new:
@@ -267,13 +332,18 @@ class ViewSync:
                     f"here add it to `exclude` in the config, or remove it from those groups on the hub.",
                 )
         for name in new:
-            if name in skills or os.path.lexists(self._path(name)):
+            if (
+                not self._pending(name)
+                and sync
+                and self.wanted(name)
+                and (name in skills or os.path.lexists(self._path(name)))
+            ):
                 intents.append(self._intent("publish", name))
         self.save()
         return intents
 
     # ------------------------------------------------------------------ materialize
-    def materialize(self, catalog: dict[str, dict]) -> list[Action]:
+    def materialize(self, catalog: dict[str, dict], resume: set[str]) -> list[Action]:
         done: list[Action] = []
         skills = self.state["skills"]
         new = self.state["new"]
@@ -284,7 +354,7 @@ class ViewSync:
         D = self.desired(catalog)
         store_names = set(self.store.local.names())
         for name in sorted(D):
-            if name in self.deleting:
+            if name in self.deleting or self._store_unavailable(name):
                 continue
             p = self._path(name)
             if self.v.materialize == "link":
@@ -316,10 +386,25 @@ class ViewSync:
                 if self.dry and not os.path.lexists(p):
                     self._log("COPY", name, "<- store")
                 continue
+            if name in self.copies:
+                if interrupted_edit(self.copies[name], self.local.scan(name)):
+                    if name not in resume:
+                        self.store.blocked.add(name)
+                        self._warn_once(
+                            name,
+                            "copy-edit",
+                            f"{name}: edited after interrupted copy; "
+                            f"review before --resume {name} (backs up and replaces project copy)",
+                        )
+                        continue
+                    self.store.backup("interrupted-view", name, self.local.read_all(name), where=self.v.key)
+                self._log("RECOVER", name, "interrupted view copy")
+                self._copy(name, into_store=False)
+                continue
             S = self.store.local.scan(name)
             st = skills.get(name)
             if not os.path.lexists(p):
-                skills[name] = {"base": self._from_store(name)}
+                self._copy(name, into_store=False)
                 continue
             if not (p / "SKILL.md").is_file():
                 continue
@@ -331,22 +416,30 @@ class ViewSync:
             if st is None:
                 self._log("FIRST CONTACT", name, "(differs from the store; store wins, backing up the view copy)")
                 self.store.backup("replaced-view", name, self.local.read_all(name), where=self.v.key)
-                skills[name] = {"base": self._from_store(name)}
+                self._copy(name, into_store=False)
             elif st.get("base") == V:
-                skills[name] = {"base": self._from_store(name)}
+                self._copy(name, into_store=False)
+            elif self.v.mode == "sync":
+                # Ingest already recorded every observed edit. A new digest here arrived during I/O.
+                self.store.pause(name)
+                warn(f"[{self.label}] {name}: view changed during sync; kept local edits, review before --resume")
             elif st.get("base") != S:  # pull mode: the store wins
                 self._log("OVERWRITE", name, "(changed in the view, but the view is pull-only; backing it up)")
                 self.store.backup("replaced-view", name, self.local.read_all(name), where=self.v.key)
-                skills[name] = {"base": self._from_store(name)}
+                self._copy(name, into_store=False)
             else:
                 self._warn_once(
                     name, "pull-edit:" + str(sorted(V.items())), f"{name}: edited, but the view is pull-only"
                 )
 
+        for name in self.copies.keys() - (D & store_names):
+            self.store.blocked.add(name)
+            self._warn_once(name, "copy-source", f"{name}: interrupted copy; source no longer available to this view")
+
         # skills this view no longer shows
         removals = []
         for name in sorted(set(skills) - D):
-            if name in new or name in self.deleting:
+            if name in self.copies or name in new or name in self.deleting or self._store_unavailable(name):
                 continue
             p = self._path(name)
             if not os.path.lexists(p):
@@ -376,6 +469,7 @@ class ViewSync:
                 f"SAFETY: {len(removals)} skills left this view's groups (> max_delete={self.max_delete}); not "
                 f"deleting them: {removals}. If intended, run `smsync sync --max-delete {len(removals)}`",
             )
+            self.store.blocked.update(removals)
             removals = []
         for name in removals:
             self._log("REMOVE", name, "(no longer in this view's groups)")

@@ -14,6 +14,7 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import tomllib
 from pathlib import Path
@@ -96,14 +97,31 @@ def snippet(client: str, entries: dict[str, dict]) -> str:
 # ------------------------------------------------------------------ JSON
 def merge_entry(path: Path, client: str, name: str, entry: dict | None, dry: bool = False) -> str:
     """Insert/replace (or remove when entry is None) one server entry. Returns a status word."""
+    return _merge_entries(path, client, {name: entry}, dry)
+
+
+def _merge_entries(path: Path, client: str, entries: dict[str, dict | None], dry: bool) -> str:
     m = _mcp(client)
-    if m.fmt == "toml":
-        return merge_toml_entry(path, name, entry, dry, m.container)
+    raw = path.read_text(encoding="utf-8") if path.exists() else ""
+    text = raw
+    statuses = []
+    for name, entry in entries.items():
+        if m.fmt == "toml":
+            status, text = _edit_toml(path, text, name, entry, m.container)
+        else:
+            status, text = _edit_json(path, text, client, name, entry)
+        statuses.append(status)
+    if not dry and text != raw:
+        _write_with_backup(path, text)
+    return statuses[0] if len(set(statuses)) == 1 else ",".join(statuses)
+
+
+def _edit_json(path: Path, raw: str, client: str, name: str, entry: dict | None) -> tuple[str, str]:
+    m = _mcp(client)
     if m.fmt != "json":
         raise SmsyncError(
             f"{path}: smsync does not edit {m.fmt} files; paste this by hand:\n{snippet(client, {name: entry})}"
         )
-    raw = path.read_text(encoding="utf-8") if path.exists() else ""
     if raw.strip():
         try:
             doc = json.loads(raw)
@@ -122,23 +140,22 @@ def merge_entry(path: Path, client: str, name: str, entry: dict | None, dry: boo
             raise SmsyncError(f"{path}: '{k}' is not an object")
     if entry is None:
         if name not in box:
-            return "absent"
+            return "absent", raw
         del box[name]
         status = "removed"
     else:
         if box.get(name) == entry:
-            return "unchanged"
+            return "unchanged", raw
         status = "updated" if name in box else "added"
         box[name] = entry
-    if not dry:
-        _write_with_backup(path, json.dumps(doc, indent=2, ensure_ascii=False) + "\n")
-    return status
+    return status, json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
 
 
 def _write_with_backup(path: Path, text: str) -> None:
     if path.exists():
-        bdir = data_dir() / "backups" / f"{time.strftime('%Y%m%d-%H%M%S')}-client-config"
-        bdir.mkdir(parents=True, exist_ok=True)
+        root = data_dir() / "backups"
+        root.mkdir(parents=True, exist_ok=True)
+        bdir = Path(tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S-"), suffix="-client-config", dir=root))
         shutil.copy2(path, bdir / (path.parent.name + "__" + path.name))
         mode = path.stat().st_mode & 0o7777
     else:
@@ -214,6 +231,13 @@ def merge_toml_entry(
     The result is re-parsed and must equal the expected document, otherwise nothing is written.
     """
     raw = path.read_text(encoding="utf-8") if path.exists() else ""
+    status, text = _edit_toml(path, raw, name, entry, container)
+    if not dry and raw != text:
+        _write_with_backup(path, text)
+    return status
+
+
+def _edit_toml(path: Path, raw: str, name: str, entry: dict | None, container: tuple[str, ...]) -> tuple[str, str]:
     where = ".".join((*container, name))
     manual = _toml_table(container, name, entry) if entry is not None else f"(remove [{where}])"
     try:
@@ -224,9 +248,9 @@ def merge_toml_entry(
     if not isinstance(servers, dict):
         raise SmsyncError(f"{path}: '{'.'.join(container)}' is not a table")
     if entry is None and name not in servers:
-        return "absent"
+        return "absent", raw
     if entry is not None and servers.get(name) == entry:
-        return "unchanged"
+        return "unchanged", raw
     status = "removed" if entry is None else ("updated" if name in servers else "added")
 
     ours_path = [*container, name]
@@ -265,9 +289,7 @@ def merge_toml_entry(
         got = None
     if got is None or prune(got) != prune(expected):
         raise SmsyncError(f"{path}: could not edit [{where}] safely; change it by hand:\n{manual}")
-    if not dry:
-        _write_with_backup(path, text)
-    return status
+    return status, text
 
 
 # ------------------------------------------------------------------ writers
@@ -287,8 +309,7 @@ def _write(client: str, path: Path, name: str, hub_url: str, groups: list[str], 
             return "present"  # good enough for a file smsync only ever suggests edits to
         log(f"{agents.get(client).name}: add this to {path} by hand:\n{snippet(client, entries)}")
         return "manual"
-    sts = [merge_entry(path, client, n, e, dry) for n, e in entries.items()]
-    return sts[0] if len(set(sts)) == 1 else ",".join(sts)
+    return _merge_entries(path, client, entries, dry)
 
 
 def write_project(

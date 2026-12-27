@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+- Record file digests before downloads, view imports and copy updates. Recover interrupted
+  transfers without uploading a mixture of old and new files. Pause on unexpected edits.
+- Show pending transfers and paused names in `status` and the new offline `status --json`.
+- Continue with other skills after a view copy I/O error and retry the affected transfer later.
+
+- Preserve edits detected during file transfers and project updates. Retry paused skills with
+  `sync --resume NAME` while retaining binary and oversized file checks.
+- Cancel stale view deletions when another copy changed. Recheck Hub metadata after backup
+  before permanent deletion. Require a complete Hub conflict backup unless explicitly forced.
+- Reuse planned file hashes when checking uploads and verify the payload before sending it.
+
+- Support MCPHub v1.4.2 content versions on upload. Persist a pause after a concurrent edit
+  (HTTP 409 SKILL_VERSION_CONFLICT). Reject malformed catalogs before reconciling deletions.
+- Add read-only `history NAME --hub [-n N]` and handle oversized file previews without creating
+  a broken store directory when SKILL.md cannot be downloaded.
+
+- Preview new imports, group removals, last-group deletion and affected project copies. Combine
+  membership requests per skill and apply view filters to previously synced skills.
+- Verify downloaded bytes before applying them. Require a complete, verified backup before
+  permanent Hub deletion. Preserve managed views when a store operation fails.
+- `sync` now returns 2 for per-skill failures and 3 for blocked operations. Check automation
+  that previously relied on zero after a warning.
+- Batch JSON and TOML group edits into one write and one backup per changed existing client file.
+- Avoid repeated store directory enumeration for each skill during planning.
+
 ## 0.4.1 - 2026-12-15
 
 - `clients write` no longer asks for confirmation when Claude Code already has the entry (the
