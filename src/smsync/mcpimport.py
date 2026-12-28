@@ -78,6 +78,8 @@ class Found:
     cfg: dict
     where: str  # file path or "claude mcp"
     removable: bool
+    source: Path
+    original: dict = field(repr=False)
 
 
 @dataclass
@@ -106,7 +108,7 @@ def scan(our_names: set[str], our_urls: list[str], only: list[str] | None = None
         if m is None or (only and k not in only):
             continue
         if m.user_cli:  # Claude Code: user scope lives in ~/.claude.json
-            path = Path.home() / ".claude.json"
+            path = clients.claude_config_path()
             box = {}
             if path.is_file():
                 try:
@@ -137,7 +139,7 @@ def scan(our_names: set[str], our_urls: list[str], only: list[str] | None = None
             if cfg is None:
                 notes.append(f"{where}: {name!r} is not a server SMsync understands; left alone")
                 continue
-            found.append(Found(k, name, cfg, where, removable))
+            found.append(Found(k, name, cfg, where, removable, path, entry))
     return found, notes
 
 
@@ -210,12 +212,16 @@ def remove_from_agents(found: list[Found]) -> bool:
             continue
         try:
             if agents.AGENTS[f.agent].mcp.user_cli:
+                if clients.claude_config_path() != f.source or clients._claude_user_entry(f.name) != f.original:
+                    warn(f"Claude: {f.name} changed since scan; kept. Review with `smsync import mcp --dry-run`")
+                    success = False
+                    continue
                 r = subprocess.run(
                     ["claude", "mcp", "remove", "--scope", "user", f.name], capture_output=True, text=True
                 )
                 st = "removed" if r.returncode == 0 else f"failed: {(r.stderr or r.stdout).strip()}"
             else:
-                st = clients.merge_entry(Path(f.where), f.agent, f.name, None)
+                st = clients.remove_if_unchanged(f.source, f.agent, f.name, f.original)
             if st not in ("removed", "absent"):
                 success = False
             log(f"  {f.agent:9} {st:10} {f.name} ({f.where})")

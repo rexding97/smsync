@@ -176,15 +176,25 @@ class Gateway:
                 failed.append(f"{u.name}: {exc}")
         routes = {}
         conflicts = set()
+        unavailable = set()
         for u, allow in members:
-            for tool in available.get(u, []):
+            tools = available.get(u)
+            if tools is not None:
+                u.last_tool_names = frozenset(t["name"] for t in tools)
+            # Previous names only reserve routes. A failed member never serves cached tools.
+            entries = tools if tools is not None else ({"name": n} for n in u.last_tool_names)
+            for tool in entries:
                 raw = tool["name"]
                 name = f"{u.name}-{raw}" if u.prefix else raw
                 if allow is not None and raw not in allow and name not in allow:
                     continue
+                if tools is None:
+                    unavailable.add(name)
+                    continue
                 if name in routes:
                     conflicts.add(name)
                 routes[name] = (u, raw, dict(tool, name=name))
+        conflicts.update(unavailable.intersection(routes))
         for name in sorted(conflicts):
             del routes[name]
             failed.append(f"ambiguous tool {name}; rename a server or restrict its tools")

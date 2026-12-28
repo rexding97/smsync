@@ -1,6 +1,6 @@
 name: publish
 
-# Release:  git tag v0.2.1 && git push origin v0.2.1   -> PyPI
+# Release:  git tag v0.9.1 && git push origin v0.9.1   -> PyPI
 # Dry run:  Actions -> publish -> Run workflow           -> build + checks only, nothing uploaded
 # Uploads use PyPI Trusted Publishing (OIDC); no API token is stored anywhere.
 
@@ -22,16 +22,13 @@ jobs:
         run: python -m unittest discover -s tests/unit -t . -v
       - name: Build
         run: uv build
-      - name: Tag must match package version
-        if: github.ref_type == 'tag'
+      - name: Verify CLI, documentation, Skill and packages
         run: |
-          version=$(python -c "import re;print(re.search(r'__version__\s*=\s*\"([^\"]+)\"', open('src/smsync/__init__.py').read()).group(1))")
-          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "tag ${GITHUB_REF_NAME} does not match package version ${version}" >&2
-            exit 1
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            python tests/check_release.py dist --tag "$GITHUB_REF_NAME"
+          else
+            python tests/check_release.py dist
           fi
-      - name: Smoke test the wheel
-        run: uv tool install dist/*.whl && smsync --version && smsync --help
       - uses: actions/upload-artifact@v4
         with:
           name: dist

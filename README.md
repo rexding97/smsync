@@ -171,6 +171,10 @@ smsync clients write --user                    # one `smsync` MCP entry per agen
 smsync skill install                           # optional: the smsync skill for your agents
 ```
 
+Use `smsync import mcp --dry-run` to inspect the sources or add `--keep` to retain the original entries.
+If an entry changes during import, SMsync keeps that entry and returns 2. Compare the agent's current
+settings with the imported copy before retrying.
+
 ### Skills
 
 ```bash
@@ -201,7 +205,8 @@ with `port = ...`; SMsync refuses to start on a busy port rather than picking an
 Agents that should not depend on the service can use `smsync mcp serve GROUP` (stdio) instead.
 
 Check a group with `smsync mcp tools GROUP`. A duplicate exposed name is omitted and calls to it
-fail. Rename one server or narrow its tool list. `curl http://127.0.0.1:27027/healthz` reports
+fail. A timeout or failed refresh keeps previously known conflicts blocked in the running gateway.
+Rename one server or narrow its tool list. `curl http://127.0.0.1:27027/healthz` reports
 aggregate call, error and activity counts. Use the configured port if it differs.
 
 ### Several machines: connect an MCPHub
@@ -225,10 +230,17 @@ Previewing a connection may authenticate to read the Hub. It creates no machine 
 When you skip a conflict, the skill stays paused across restarts. Check both copies before
 `smsync sync --dry-run --resume NAME`. First contact can replace the local copy with the Hub copy.
 
+Both migration commands show differing tool selections by group and server. An unresolved tool
+conflict returns 3, even with `--yes`. Use `--prefer-tools hub` to keep the Hub selection or
+`--prefer-tools local` to keep the local selection. On connect, the latter changes shared groups
+for other machines too. The separate `--prefer` flag controls skill contents.
+
 Run `smsync hub disconnect --dry-run` to check group membership, server settings and skill files.
 Use `smsync hub disconnect --yes` to copy them back and switch to local mode. Add `--revoke`
 to remove this machine's Hub keys after switching. After an interruption, check
 `smsync status --json` and repeat the original command with the same Hub and options.
+Before the backend switch, `smsync hub cancel --dry-run` can verify the local recovery snapshot
+offline. Review its output before running `smsync hub cancel --yes`. Changes on the Hub remain.
 See [operations and recovery](docs/operations.md) for lock, backup and retry details.
 
 ### MCP access through the hub (without the local gateway)
@@ -427,7 +439,8 @@ Credentials live in `~/.config/smsync/credentials.json` (mode 600). Environment 
 | `mcp list/add/remove/tools`, `mcp serve GROUP` | MCP servers behind the gateway; stdio gateway |
 | `agents [--detect]` | supported agents, their skill dirs and MCP files; which are installed here |
 | `clients write [--project] [--user] [--clients ...] [--dry-run] [--yes]` | write MCP client configs (asks first) |
-| `hub connect URL`, `hub disconnect [--dry-run] [--revoke]` | move to an MCPHub (several machines) and back |
+| `hub connect URL`, `hub disconnect [--revoke]` | preview with `--dry-run` and resolve tool conflicts with `--prefer-tools local\|hub` |
+| `hub cancel [--dry-run] [--yes]` | restore local files offline after an interrupted migration |
 | `login`, `logout`, `key ensure`, `env` | hub key for this machine; group-scoped MCP key for clients |
 | `history [NAME] [-p] [-n N] [--hub]`, `restore NAME REV [--hub]` | version history, roll a skill back |
 | `status [--json]`, `doctor` | inspect and diagnose |

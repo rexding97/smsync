@@ -66,6 +66,8 @@ class Upstream:
         self.retired = False
         self.discovery: Future | None = None
         self.tools_cache: list[dict] | None = None
+        # Cache invalidation must not release names that may still collide with a peer.
+        self.last_tool_names: frozenset[str] = frozenset()
         self.last_used = time.monotonic()
         self.error: str | None = None
 

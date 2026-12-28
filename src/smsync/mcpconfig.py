@@ -16,13 +16,14 @@ With a hub, groups live on the hub and this file only keeps the servers that run
 (``localOnly``) and which hub group's endpoint shows them.
 
 The file may hold secrets in plain text (it is local and mode 600). Every change made by smsync
-is preceded by a backup in ``<data>/backups/<stamp>-mcp-json/``.
+is preceded by a backup in ``<data>/backups/`` under the migration or ``-mcp-json`` directory.
 """
 
 from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +59,49 @@ def group_server_names(group: dict) -> list[str]:
         if n:
             out.append(str(n))
     return out
+
+
+def group_bindings(group: dict) -> Iterator[tuple[str, str | dict]]:
+    """Reject malformed bindings during migration so they cannot silently change access."""
+    entries = group.get("servers")
+    if entries is None:
+        return
+    if not isinstance(entries, list):
+        raise SmsyncError(f"invalid server list in group {group.get('name')}")
+    for entry in entries:
+        name = entry.get("name") if isinstance(entry, dict) else entry
+        if not isinstance(name, str) or not name.strip():
+            raise SmsyncError(f"invalid server binding in group {group.get('name')}")
+        yield name, entry
+
+
+def group_tools(group: dict, server: str) -> str | list[str] | None:
+    """Canonical tool selection. None means unbound, [] deliberately enables no tools."""
+    matches = [entry for name, entry in group_bindings(group) if name == server]
+    if not matches:
+        return None
+    if len(matches) > 1:
+        raise SmsyncError(f"{server}: duplicate binding in group {group.get('name')}")
+    entry = matches[0]
+    tools = None if isinstance(entry, str) else entry.get("tools")
+    if tools in (None, "all"):
+        return "all"
+    if not isinstance(tools, list) or not all(isinstance(t, str) and t.strip() for t in tools):
+        raise SmsyncError(f"{server}: invalid tool selection in group {group.get('name')}")
+    return sorted(set(tools))
+
+
+def set_group_tools(group: dict, server: str, tools: str | list[str]) -> None:
+    """Change only this binding's tools, preserving other MCP capabilities."""
+    if group.get("servers") is None:
+        group["servers"] = []
+    entries = group["servers"]
+    new = {"name": server, "tools": tools, "prompts": "all", "resources": "all"}
+    for index, entry in enumerate(entries):
+        if (entry if isinstance(entry, str) else entry.get("name")) == server:
+            entries[index] = new if isinstance(entry, str) else dict(entry, tools=tools)
+            return
+    entries.append(new)
 
 
 class McpConfig:

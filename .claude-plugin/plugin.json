@@ -1,6 +1,6 @@
 {
   "name": "smsync",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "description": "SMsync: one place for your AI agents' skills and MCP servers. The skill installs and operates the smsync CLI - import and dedupe skills from every agent, groups with on/off, one local MCP gateway, and MCPHub for several machines.",
   "author": { "name": "rexding97", "url": "https://github.com/rexding97" },
   "homepage": "https://github.com/rexding97/smsync",

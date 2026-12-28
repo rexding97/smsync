@@ -43,8 +43,8 @@ after they agree.
   run it inside `eval "$(smsync env)"`, never on its own in a transcript. `mcp.json` may hold
   API keys: do not print it; use `smsync mcp list`.
 - Hub mode: ask the user for the hub URL and their MCPHub username; let them type the password
-  into the prompt themselves (or pipe it with `--password-stdin` only if they insist).
-- Run `--dry-run` first and show the plan for `import skills`, `import mcp`, `hub connect`, `hub disconnect`, the
+  into the prompt themselves (or pipe it with `--username NAME --password-stdin` only if they insist).
+- Run `--dry-run` first and show the plan for `import skills`, `import mcp`, `hub connect`, `hub disconnect`, `hub cancel`, the
   first real `sync` on a machine or project, and anything that deletes.
 - When `import skills` reports differing copies, show them to the user and let them choose
   (`--prefer AGENT|store|newest`); never pick for them.
@@ -109,6 +109,9 @@ them; a differing local copy is backed up and the hub version wins.
 
 Preview with `smsync hub disconnect --dry-run`. Confirm the plan before switching with
 `smsync hub disconnect`. Use `--revoke` only when the user also wants the machine's Hub keys removed.
+Treat `TOOLS CONFLICT` as a separate decision from skill contents. Review both sides for
+each group and server before using `--prefer-tools local|hub`. On connect, choosing local
+updates the Hub group for all its users. `--yes` alone leaves these conflicts blocked.
 A connect preview may log in to read metadata. Machine keys are created only after confirmation.
 For a skipped conflict, compare both copies before `smsync sync --dry-run --resume NAME`.
 The Hub copy can replace local files on first contact.
@@ -197,8 +200,9 @@ UI; every machine picks them up through the `smsync` entry (shared groups get `s
 | `server '...' is not registered` / `has no tools` | `smsync group list` / the MCPHub UI shows the registered servers and their tools. |
 | Client cannot connect / 401 on `<hub>/mcp/<group>` | `smsync key ensure`, then a new shell (`echo ${SMSYNC_MCP_TOKEN:+set}`), then restart the client. |
 | `another smsync writer` | Retry after the active command or daemon cycle finishes. Leave the lock file alone. |
-| Interrupted migration | Read `migration` in `smsync status --json`. Repeat the same Hub command with the original options. Keep the state directory intact. |
-| Ambiguous tool | Run `smsync mcp tools GROUP`. Rename one server or narrow its tool list. |
+| Interrupted migration | Read `migration` and `next_steps` in `smsync status --json`. Resume with the same options or preview `smsync hub cancel --dry-run` before the backend switch. Cancellation restores only local data and leaves Hub changes in place. Keep older journals without snapshots for retry. |
+| MCP entry changed during import | Preserve the client entry. Compare it with the imported settings before another `smsync import mcp --dry-run`. |
+| Ambiguous tool | A timeout keeps known conflicts blocked in the running gateway. Run `smsync mcp tools GROUP`. Rename one server or narrow its tool list. |
 | Wrong edit / want an old version | `smsync history <skill> -p`, then `smsync restore <skill> <rev>` |
 | `incomplete backup` | Permanent deletion stopped. Restore the deleted view entry to cancel. Check other machines for matching binaries before retrying. |
 | `digest mismatch` | The downloaded bytes differ from the listing. Wait for edits to finish, then preview again. |

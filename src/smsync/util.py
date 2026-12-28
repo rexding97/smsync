@@ -107,8 +107,12 @@ def read_json(path: Path, default: Any = None) -> Any:
         return default
 
 
+def json_bytes(obj: Any) -> bytes:
+    return (json.dumps(obj, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode()
+
+
 def write_json(path: Path, obj: Any, mode: int | None = None) -> None:
-    atomic_write(path, (json.dumps(obj, indent=2, ensure_ascii=False, sort_keys=True) + "\n").encode(), mode)
+    atomic_write(path, json_bytes(obj), mode)
 
 
 def check_private(path: Path) -> None:

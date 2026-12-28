@@ -24,19 +24,27 @@ version, recorded in history), merge publication groups, create the shared MCP s
 and bind them, mark the rest `smsync.localOnly`. The local registry stays in place until disconnect rebuilds it.
 `smsync hub disconnect` copies groups, instructions, server configs (owners/admins get them in
 full), membership and missing or stale skill files back. It backs up the old registry before replacement.
+For each shared group binding, both directions distinguish missing membership, all tools,
+an empty list and a set of tool names. Reordering or repeating names has no effect.
+Connect reads the resulting Hub selections back before removing the local server.
 
 ### Commands and recovery
 
 `cli.py` owns argument parsing, backend selection and command dispatch. `cli_agents.py` installs
 client entries. `cli_mcp.py` manages local servers and imports. `cli_skills.py` handles sources
 and view visibility. `cli_runtime.py` builds views and runs the daemon. `coordination.py` owns
-the process locks and the migration journal. `transfer.py` verifies downloaded bytes, writes
+the process locks and the migration journal. `cli_recovery.py` presents offline status and
+cancellation. `recovery.py` tracks the first backup and expected digests for each local
+migration write. `transfer.py` verifies downloaded bytes, writes
 exclusive backups and archives full directories, including files excluded from sync.
 
 The daemon keeps a singleton lock and takes the shared writer lock for each cycle. It reloads
 durable state between cycles and retains in-memory debounce information. Reads and previews
 can see a changing system. Migration retries compute a fresh plan for the same Hub and
-direction. The journal stores progress and file hashes for an interrupted disconnect. Backend
+direction. The journal records confirmed remote operations, progress and local file hashes.
+Cancellation checks the full batch, marks the journal as cancelling, restores local data and
+clears the journal after verification. Other operations cannot resume a half-finished undo.
+Backend
 settings change in one atomic TOML replacement after verification. Hub writes already made
 may survive a failure. See [operations](operations.md) for recovery steps.
 

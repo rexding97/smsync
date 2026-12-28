@@ -42,7 +42,7 @@ packages = ["src/smsync"]
 "skills/smsync/SKILL.md" = "smsync/data/SKILL.md"
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "skills", "tests", "docs", "README.md", "README.zh-CN.md", "LICENSE", "CHANGELOG.md"]
+include = ["src", "skills", ".claude-plugin", "tests", "docs", "README.md", "README.zh-CN.md", "LICENSE", "CHANGELOG.md"]
 
 [tool.ruff]
 line-length = 120

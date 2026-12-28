@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import json
 import os
 import socket
 import sys
 from pathlib import Path
 
-from . import __version__, agents, coordination, hubconnect, importer, service, tomledit
+from . import __version__, agents, coordination, hubconnect, importer, recovery, service, tomledit
 from . import sources as srcmod
 from .cli_agents import (
     _confirm,
@@ -25,6 +24,7 @@ from .cli_mcp import (
     cmd_mcp_tools,
     import_servers,
 )
+from .cli_recovery import cmd_hub_cancel, cmd_status
 from .cli_runtime import (
     _auto_key_scope,
     _gateway_probe,
@@ -46,6 +46,7 @@ from .cli_skills import (
 )
 from .config import (
     PROJECT_FILE,
+    credentials_path,
     load_credentials_file,
     load_project,
     load_user_config,
@@ -62,7 +63,7 @@ from .hub import Credentials, Hub, HubError
 from .keys import sync_mcp_key_scope, wanted_groups
 from .localfs import valid_name
 from .localhub import LocalHub
-from .util import SmsyncError, atomic_write, config_dir, data_dir, log, read_json, set_verbose, warn
+from .util import SmsyncError, atomic_write, config_dir, log, set_verbose, warn
 
 HOST = socket.gethostname().split(".")[0]
 
@@ -118,11 +119,23 @@ def cmd_init(a) -> int:
     return 0
 
 
+def _login_input(a) -> tuple[str, str]:
+    if a.password_stdin and not a.username:
+        raise SmsyncError("use --username NAME with --password-stdin")
+    try:
+        username = a.username or input("MCPHub username: ").strip()
+        password = sys.stdin.readline().rstrip("\n") if a.password_stdin else getpass.getpass("MCPHub password: ")
+    except EOFError:
+        raise SmsyncError("login input ended; retry with --username NAME --password-stdin") from None
+    if not username or not password:
+        raise SmsyncError("missing username or password; supply --username NAME and a non-empty password")
+    return username, password
+
+
 def cmd_login(a) -> int:
     cfg = load_user_config()
     _need_hub(cfg, "login")
-    username = a.username or input("MCPHub username: ").strip()
-    password = sys.stdin.readline().rstrip("\n") if a.password_stdin else getpass.getpass("MCPHub password: ")
+    username, password = _login_input(a)
     hub = Hub(cfg.hub_url, Credentials(username=username, password=password), insecure=cfg.insecure_tls)
     hub.login(username, password)
     creds = load_credentials_file()
@@ -135,19 +148,26 @@ def cmd_login(a) -> int:
     return 0
 
 
-def _create_sync_key(hub: Hub, hub_url: str, insecure: bool, username: str) -> str:
+def _create_sync_key(hub: Hub, hub_url: str, insecure: bool, username: str, *, migrating: bool = False) -> str:
     """Create (rotate) this machine's sync key with a logged-in hub; store it. Returns the token."""
     creds = load_credentials_file()
     name = f"smsync-sync@{HOST}"
     for k in hub.list_keys():
         if k.get("name") == name:
             hub.delete_key(k["id"])  # token is only shown once: rotate instead of reusing
+            if migrating:
+                coordination.remote_change("revoked previous sync key (sign in again if needed)")
     key = hub.create_key(name, "all")
+    if migrating:
+        coordination.remote_change("created sync key (review or revoke on the Hub)")
     probe = Hub(hub_url, Credentials(api_key=key["token"]), insecure=insecure)
     probe.list_skills()
     creds.pop("password", None)
     creds.update(api_key=key["token"], api_key_id=key["id"], username=username)
-    save_credentials_file(creds)
+    if migrating:
+        recovery.save_json(credentials_path(), {k: v for k, v in creds.items() if v})
+    else:
+        save_credentials_file(creds)
     log(
         f"created hub key {name!r} (access: all) and stored it in {config_dir() / 'credentials.json'}; "
         "your password was not saved"
@@ -197,90 +217,19 @@ def cmd_sync(a) -> int:
     if not a.dry_run and not cfg.local:
         _auto_key_scope(hub, [vs.v for vs in s.views], {})
     log(("planned" if a.dry_run else "done") + f": {len(acts)} change(s), {len(s.views)} view(s)")
+    return _sync_result(s)
+
+
+def _sync_result(s) -> int:
     if s.store.failed or s.store.blocked:
         warn(f"sync incomplete: {len(s.store.failed)} failed, {len(s.store.blocked)} blocked")
+        warn("check smsync status for paused items and smsync sync --dry-run before retrying")
         return 2 if s.store.failed else 3
     return 0
 
 
 def cmd_daemon(a) -> int:
     return run_daemon(_backend)
-
-
-def cmd_status(a) -> int:
-    cfg = load_user_config()
-    creds = None if cfg.local else resolve_credentials()
-    state = data_dir() / "state"
-    st = read_json(state / "store.json", {}) or {}
-    record = coordination.pending()
-    migration = {k: record[k] for k in ("direction", "step")} if record else None
-    recovery = {
-        "downloads": sorted(st.get("downloads", {})),
-        "imports": {name: entry["view"] for name, entry in st.get("imports", {}).items()},
-        "paused": sorted(set(st.get("races", {})) | set(st.get("skipped", {}))),
-    }
-    views = []
-    for v in _views(cfg):
-        vst = read_json(state / f"view-{v.key}.json", {}) or {}
-        views.append(
-            {
-                "key": v.key,
-                "label": v.label,
-                "dir": str(v.dir),
-                "groups": v.groups,
-                "mode": v.mode,
-                "materialize": v.materialize,
-                "skills": len(vst.get("skills", {})),
-                "copies": sorted(vst.get("copies", {})),
-            }
-        )
-    auth = None if creds is None else "api key" if creds.api_key else "password" if creds.password else "NOT LOGGED IN"
-    gateway = f"{cfg.gateway_url}/mcp/<group>" if cfg.gateway else None
-    daemon = service.status()
-    count = len(st.get("skills", {}))
-    if a.json:
-        print(
-            json.dumps(
-                {
-                    "mode": "local" if cfg.local else "hub",
-                    "gateway": gateway,
-                    "hub": cfg.hub_url,
-                    "auth": auth,
-                    "service": daemon,
-                    "store": {"dir": str(cfg.store_dir), "skills": count},
-                    "recovery": recovery,
-                    "migration": migration,
-                    "views": views,
-                },
-                ensure_ascii=False,
-                indent=2,
-                sort_keys=True,
-            )
-        )
-        return 0
-    if cfg.local:
-        print("mode:     local (groups, skills and MCP servers on this machine; `smsync hub connect` for more)")
-    else:
-        print(f"hub:      {cfg.hub_url}")
-        print(f"auth:     {auth}")
-    if gateway:
-        print(f"gateway:  {gateway}")
-    print(f"service:  {daemon}")
-    print(f"store:    {cfg.store_dir} ({count} skills synced)")
-    if migration:
-        print(f"migration: hub {migration['direction']} ({migration['step']}); rerun with the same settings")
-    for kind, entries in recovery.items():
-        if entries:
-            print(f"          {kind}: {', '.join(sorted(entries))}")
-    for view in views:
-        print(f"view:     {view['label']}")
-        print(
-            f"          dir={view['dir']} groups={','.join(view['groups'])} mode={view['mode']} "
-            f"{view['materialize']} skills={view['skills']}"
-        )
-        if view["copies"]:
-            print(f"          interrupted copies: {', '.join(view['copies'])}")
-    return 0
 
 
 # ------------------------------------------------------------------ projects & groups
@@ -745,7 +694,7 @@ def _sync_now(cfg) -> int:
     s = _syncer(cfg, _backend(cfg), debounce=False)
     acts = s.cycle()
     log(f"synced: {len(acts)} change(s)")
-    return 2 if s.store.failed else 3 if s.store.blocked else 0
+    return _sync_result(s)
 
 
 def cmd_mcp_add(a) -> int:
@@ -766,17 +715,34 @@ def cmd_hub_connect(a) -> int:
     info = Hub(url, Credentials(), insecure=a.insecure).public_config()
     log(f"hub {url} ({info.get('name', 'mcphub')} {info.get('version', '?')})")
     creds = resolve_credentials()
-    if creds.api_key and not a.username:
+    if creds.api_key and not a.username and not a.password_stdin:
         hub = Hub(url, creds, insecure=a.insecure)
     else:
-        username = a.username or input("MCPHub username: ").strip()
-        password = sys.stdin.readline().rstrip("\n") if a.password_stdin else getpass.getpass("MCPHub password: ")
+        username, password = _login_input(a)
         login = Hub(url, Credentials(username=username, password=password), insecure=a.insecure)
         hub = login
     local = LocalHub(cfg.store_dir, cfg.exclude_files)
     plan = hubconnect.plan_connect(local, hub, set(a.share or []), set(a.keep_local or []), a.share_all)
+    plan.prefer_tools = a.prefer_tools
     lines = hubconnect.describe_connect(plan)
-    print("\n".join(lines) if lines else "  nothing local to move (empty groups)")
+    print("\n".join(lines))
+    if plan.conflicts:
+        log(
+            f"skill conflicts: keep {a.prefer}"
+            if a.prefer
+            else "skills differ: choose --prefer local|hub or decide interactively"
+        )
+    if a.prefer_tools == "local" and any(b.conflict for s in plan.servers for b in s.groups.values()):
+        warn("Local tool selections will replace the Hub lists for all machines sharing these groups.")
+    if plan.unresolved_tools:
+        warn(
+            "No changes applied. Use --prefer-tools hub to keep Hub lists, "
+            "or --prefer-tools local to update shared groups for all machines."
+        )
+        return 3
+    if any(s.share and s.on_hub == "different" for s in plan.servers):
+        warn("No changes applied. Rename the conflicting server or use --keep-local NAME.")
+        return 3
     interactive = sys.stdin.isatty() and not a.password_stdin
     for c in plan.conflicts:
         if a.dry_run and not a.prefer:
@@ -806,9 +772,10 @@ def cmd_hub_connect(a) -> int:
         if not _confirm(f"connect to {url} and move the items above?"):
             return 1
     prepared = hubconnect.preflight_connect(plan, hub, _store_dir(cfg))
-    coordination.begin("connect", url)
+    hubconnect.check_local_config(local)
+    recovery.begin("connect", url, _store_dir(cfg))
     if not creds.api_key or a.username:
-        token = _create_sync_key(login, url, a.insecure, username)
+        token = _create_sync_key(login, url, a.insecure, username, migrating=True)
         hub = Hub(url, Credentials(api_key=token), insecure=a.insecure)
     hubconnect.apply_connect(plan, local, hub, _store_dir(cfg), History(cfg.store_dir, cfg.history), prepared=prepared)
     coordination.checkpoint("verified")
@@ -838,17 +805,35 @@ def cmd_hub_disconnect(a) -> int:
         raise SmsyncError("no subscribed groups; check the views before disconnect")
     log(f"copy groups {groups}, their skills' membership and MCP servers from {cfg.hub_url} to this machine")
     local = LocalHub(cfg.store_dir, cfg.exclude_files)
+
+    def summary(counts):
+        return f"{counts['groups']} group(s), {counts['skills']} skill(s), {counts['servers']} new server(s)"
+
+    def confirm(counts):
+        log(f"disconnect: {summary(counts)}")
+        if a.revoke:
+            warn("The Hub keys for this machine will also be revoked.")
+        if not a.yes:
+            if not sys.stdin.isatty():
+                raise SmsyncError("pass --yes to disconnect (or --dry-run to preview)")
+            if not _confirm("switch this machine to local mode?"):
+                raise SmsyncError("disconnect cancelled")
+
+    counts = hubconnect.disconnect(
+        hub,
+        local,
+        groups,
+        _store_dir(cfg),
+        migration_url=cfg.hub_url,
+        dry_run=a.dry_run,
+        prefer_tools=a.prefer_tools,
+        confirm=confirm,
+    )
     if a.dry_run:
-        counts = hubconnect.disconnect(hub, local, groups, _store_dir(cfg), dry_run=True)
-        log(f"dry run: {counts}; nothing changed")
+        log(f"dry run: {summary(counts)}; nothing changed")
+        if a.revoke:
+            log("would revoke this machine's Hub keys after disconnect")
         return 0
-    if not a.yes:
-        if not sys.stdin.isatty():
-            log("pass --yes to disconnect")
-            return 1
-        if not _confirm("switch this machine to local mode? (the hub itself is not changed)"):
-            return 1
-    counts = hubconnect.disconnect(hub, local, groups, _store_dir(cfg), migration_url=cfg.hub_url)
     coordination.checkpoint("verified")
     tomledit.set_scalar(cfg.path, "backend", "local")
     coordination.finish()
@@ -909,6 +894,11 @@ def cmd_doctor(a) -> int:
 
     check("config", _cfg)
     if cfg is None:
+        return 1
+    record = coordination.pending()
+    if record:
+        print(f"  FAIL  hub {record['direction']} interrupted ({record['step']})")
+        print(f"  next  {coordination.guidance(record, switched=recovery.switched(record, cfg.local))}")
         return 1
     hub = _backend(cfg)
     if cfg.local:
@@ -1174,10 +1164,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     hp = sub.add_parser("hub", help="connect an MCPHub (several machines) or go back to local mode")
     hp = hp.add_subparsers(dest="sub", required=True)
-    p = hp.add_parser("connect", help="move local groups, skills and shared MCP servers to an MCPHub")
+    p = hp.add_parser(
+        "connect",
+        help="move local groups, skills and shared MCP servers to an MCPHub",
+        description="Preview with --dry-run. Skill and tool conflicts require separate choices.",
+        epilog="Check smsync status after an interruption. Preview recovery with smsync hub cancel --dry-run.",
+    )
     p.add_argument("url")
     p.add_argument("--username")
-    p.add_argument("--password-stdin", action="store_true")
+    p.add_argument("--password-stdin", action="store_true", help="read password from stdin (requires --username)")
     p.add_argument("--insecure", action="store_true", help="skip TLS verification (self-signed hubs)")
     p.add_argument("--prefer", choices=["local", "hub"], help="for skills that differ on the hub")
     p.add_argument("--share", action="append", metavar="SERVER", help="put this MCP server on the hub")
@@ -1185,12 +1180,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--share-all", action="store_true", help="put every MCP server on the hub")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--yes", "-y", action="store_true")
+    p.add_argument(
+        "--prefer-tools",
+        choices=["local", "hub"],
+        help="keep Hub tool lists or apply local lists to all machines sharing the affected groups",
+    )
     p.set_defaults(fn=cmd_hub_connect)
     p = hp.add_parser("disconnect", help="copy what this machine uses from the hub and switch to local mode")
     p.add_argument("--revoke", action="store_true", help="also delete this machine's keys on the hub")
     p.add_argument("--yes", "-y", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument(
+        "--prefer-tools",
+        choices=["local", "hub"],
+        help="choose which tool lists to keep on this machine when both sides differ",
+    )
     p.set_defaults(fn=cmd_hub_disconnect)
+    p = hp.add_parser(
+        "cancel",
+        help="restore local files after an interrupted migration, offline",
+        description="Restore the pre-migration local files before the backend switch. Hub changes remain in place.",
+    )
+    p.add_argument("--dry-run", action="store_true", help="list affected files and verify backups without writing")
+    p.add_argument("--yes", "-y", action="store_true", help="restore local files without prompting")
+    p.set_defaults(fn=cmd_hub_cancel)
 
     p = sub.add_parser("history", help="version history of the skills in the store")
     p.add_argument("skill", nargs="?", help="only this skill")
@@ -1253,14 +1266,20 @@ def main(argv: list[str] | None = None) -> int:
                         if a.revoke:
                             return _revoke_hub_keys(Hub(cfg.hub_url, resolve_credentials(), insecure=cfg.insecure_tls))
                         return 0
-            else:
+            elif a.fn is not cmd_hub_cancel:
                 coordination.check_ready()
             return a.fn(a) or 0
+    except hubconnect.ToolConflict as e:
+        warn(str(e))
+        return 3
     except SmsyncError as e:
         print(f"smsync: error: {e}", file=sys.stderr)
-        return 1
+        code = 1
     except OSError as e:
         warn(f"operation failed: {e}")
-        return 2
+        code = 2
     except KeyboardInterrupt:
-        return 130
+        code = 130
+    if a.fn in (cmd_hub_connect, cmd_hub_disconnect, cmd_hub_cancel) and coordination.journal_path().exists():
+        warn("migration pending. Run smsync status for recovery steps.")
+    return code

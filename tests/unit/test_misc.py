@@ -32,6 +32,59 @@ class Tmp(unittest.TestCase):
 
 
 class ClientTests(Tmp):
+    def test_import_rechecks_toml_entry_and_config_location(self):
+        from smsync import mcpimport
+
+        path = self.root / "config.toml"
+        raw = '[mcp_servers.demo]\ncommand="test"\n'
+        path.write_text(raw)
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.root)}):
+            found, _ = mcpimport.scan(set(), [], ["codex"])
+            self.assertEqual(len(found), 1)
+            path.write_text(raw + "startup_timeout_sec = 15\n")
+            with self.assertRaisesRegex(SmsyncError, "changed"):
+                clients.remove_if_unchanged(path, "codex", "demo", found[0].original)
+            self.assertIn("startup_timeout_sec", path.read_text())
+            path.write_text(raw)
+            with (
+                mock.patch.dict(os.environ, {"CODEX_HOME": str(self.root / "new")}),
+                self.assertRaisesRegex(SmsyncError, "path changed"),
+            ):
+                clients.remove_if_unchanged(path, "codex", "demo", found[0].original)
+            self.assertEqual(path.read_text(), raw)
+
+    def test_client_edit_during_backup_is_preserved(self):
+        path = self.root / "config.toml"
+        path.write_text('[mcp_servers.demo]\ncommand="test"\n')
+
+        def edit(*args):
+            path.write_text("# newer version\n")
+
+        with (
+            mock.patch("smsync.clients.transfer.backup", side_effect=edit),
+            self.assertRaisesRegex(SmsyncError, "changed"),
+        ):
+            clients.merge_entry(path, "codex", "demo", None)
+        self.assertEqual(path.read_text(), "# newer version\n")
+
+    def test_import_rechecks_claude_user_entry_before_invoking_cli(self):
+        from smsync import mcpimport
+
+        path = self.root / ".claude.json"
+        path.write_text(json.dumps({"mcpServers": {"demo": {"command": "old"}}}))
+        with (
+            mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.root)}),
+            mock.patch("shutil.which", return_value="/fake/claude"),
+            mock.patch("subprocess.run") as run,
+            mock.patch("smsync.mcpimport.warn") as warn,
+        ):
+            found, _ = mcpimport.scan(set(), [], ["claude"])
+            self.assertEqual(len(found), 1)
+            path.write_text(json.dumps({"mcpServers": {"demo": {"command": "new"}}}))
+            self.assertFalse(mcpimport.remove_from_agents(found))
+            warn.assert_called_once()
+            run.assert_not_called()
+
     def test_multigroup_backup_is_original(self):
         for client, rel, original in [("claude", ".mcp.json", "{}"), ("codex", ".codex/config.toml", "# custom")]:
             path = self.root / rel
@@ -347,6 +400,7 @@ class CliTests(Tmp):
         self.assertEqual(status["recovery"]["imports"], {"beta": "global"})
         self.assertEqual(status["recovery"]["paused"], ["gamma"])
         self.assertEqual(status["views"][0]["copies"], ["delta"])
+        self.assertIn("smsync sync --dry-run --resume gamma", str(status["next_steps"]))
         self.assertNotIn("private-file", out.getvalue())
         with mock.patch("smsync.cli.service.status", return_value="active"), redirect_stdout(StringIO()) as out:
             self.assertEqual(main(["status"]), 0)

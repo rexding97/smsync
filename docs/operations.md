@@ -27,6 +27,23 @@ smsync hub disconnect --dry-run
    the resulting mode and `recovery.paused`, then run `smsync sync --dry-run` and
    `smsync mcp tools GROUP`. Check the agent entries if the endpoint changed.
 
+### Reading a tool conflict
+
+`TOOLS CONFLICT common/repo local=['search'] hub=['read']` means this machine and the
+Hub expose different tools for the same binding. A list comparison shows additions and
+removals going from local to Hub. `all` includes future tools and `[]` enables none.
+The order of explicit names and repeated names have no effect.
+
+| Preference | Connect | Disconnect |
+| --- | --- | --- |
+| `--prefer-tools hub` | Keep existing Hub lists | Copy the Hub lists onto this machine |
+| `--prefer-tools local` | Update shared lists for every machine using these groups | Keep existing local lists |
+
+The preference covers **all** conflicting bindings in the plan. For mixed choices, align
+individual groups first and preview again. A missing binding is copied automatically.
+Unresolved tool conflicts return 3 even with `--yes`. Use `--prefer local|hub` separately
+for skill contents. For non-interactive password input, supply `--username NAME --password-stdin`.
+
 ## Interrupted migrations
 
 An active journal at `<data>/state/migration.json` pauses other writers, including daemon
@@ -39,11 +56,42 @@ and adopts completed work. Remote changes can persist between attempts.
 | --- | --- |
 | `started`, `groups`, `skills`, `servers` | Check access to the original Hub. Compare group names, published skills and server bindings before retrying. |
 | `writing`, `files` | Check free space and local changes. Save new edits outside synced directories before retrying disconnect. |
+| `cancelling` | Verify backups again with `smsync hub cancel --dry-run` and finish the offline restore. |
 | `verified` | Check the configured mode. Repeat the command to finish the switch or clear a completed journal. |
 
 If the mode already changed and the journal is gone, check for a follow-up failure. Retry
 `smsync key ensure` or `smsync sync` in Hub mode as indicated. Check any failed key revocations
 on the Hub. Reissuing a completed connect can produce an “already connected” error.
+
+### Cancel before the backend switch
+
+Run these commands on the original machine using the same config directory, store and exclusions.
+While a migration is pending, `doctor` stops after local diagnostics. `status --json` includes
+a `next_steps` list with guidance.
+
+```bash
+smsync status
+smsync hub cancel --dry-run
+# After reviewing the affected skills, state files and confirmed Hub changes
+smsync hub cancel --yes
+smsync sync --dry-run
+```
+
+Cancellation works offline. The final sync preview needs the Hub in Hub mode. If a daemon
+is running, normal cycles resume once the journal clears. Pause it first to inspect the
+restored files before any sync.
+
+SMsync verifies the entire recovery set before restoring local files. The original snapshots
+remain in the backup directory printed by the preview. A new skill loses only the files
+downloaded by the migration. Excluded files stay in place. If a file has unexpected contents,
+save edits separately and compare it with the original backup. Restore any damaged backup from
+a trusted copy and repeat the preview. Keep the journal until recovery succeeds.
+
+Hub groups, skills, publications, server changes and key rotations remain in effect. The
+confirmed actions can omit a request interrupted before its response was recorded. Check the
+Hub when it becomes reachable. Review unused machine keys and sign in again if the previous
+key was revoked. After a completed backend switch or for a 0.9.0 journal without a snapshot,
+repeat the original migration command with its original options.
 
 ## Paused skills and local backups
 
@@ -59,6 +107,19 @@ directories ending in `-connect`, `-disconnect`, `-import`, `-update`, `-mcp-jso
 Directory archives also contain files excluded from sync. Compare a backup outside synced
 paths before restoring files. Preview again before publishing the restored version.
 
+## Import cleanup and tool discovery
+
+If a user entry changes between scanning and cleanup, `import mcp` leaves that entry in the
+client and returns 2. Other unchanged entries may already have moved. Compare the client
+entry with the imported server and rerun `smsync import mcp --dry-run`. Use `--keep` when
+you intend to keep both. JSON and TOML writes also check the source bytes after backup.
+Claude Code uses its CLI, so avoid simultaneous edits while the CLI runs.
+
+A running gateway retains the last successfully discovered names of each upstream for
+collision checks across failed refreshes. List and call both reject known ambiguous names.
+A successful refresh replaces these names. Restarting the gateway or replacing the upstream
+clears that memory. Check the group with all servers online before relying on a fresh gateway.
+
 ## Routine checks
 
 - The daemon holds `daemon.lock` for its lifetime. It takes the writer lock only during a
@@ -71,3 +132,20 @@ paths before restoring files. Preview again before publishing the restored versi
   `discovery_errors` includes timeouts and name conflicts. `upstreams` counts configured
   local servers and instantiated Hub group clients. A healthy HTTP listener can still
   have unavailable upstreams. Check `smsync mcp tools GROUP` and `<data>/logs/mcp-SERVER.log`.
+
+## Release verification
+
+Set the same version in `src/smsync/__init__.py`, `.claude-plugin/plugin.json` and the
+release heading in `CHANGELOG.md`. Build into an empty directory and check the proposed
+tag before pushing. For example, for version 0.9.1 run
+
+```bash
+uv build --out-dir dist/0.9.1
+python tests/check_release.py dist/0.9.1 --tag v0.9.1
+```
+
+The check compares packaged modules, documentation and Skill bytes with the checkout.
+It installs the wheel offline under a temporary home and exercises documented commands,
+including `smsync skill install`. The CI and publishing workflows run this check for each
+build. An extra distribution or a version mismatch stops publication. Review changes
+to documented behavior separately.

@@ -130,6 +130,58 @@ class GatewayCoreTests(GatewayBase):
             self.gw.call_tool("common", "fake-two-echo", {})
             invoke.assert_called_once_with("two-echo", {}, None)
 
+    def test_offline_member_does_not_resolve_known_collision(self):
+        from smsync.gateway import UpstreamError
+
+        a, b = self.gw.upstreams.values()
+        a.tools_cache = [{"name": "two-echo"}, {"name": "healthy"}]
+        b.tools_cache = [{"name": "echo"}]
+        self.assertIn("ambiguous", str(self.gw.list_tools("common")[1]))
+        b.tools_cache = None
+        with (
+            mock.patch.object(b, "list_tools", side_effect=UpstreamError("offline")),
+            mock.patch.object(a, "call_tool", return_value={}) as invoke,
+        ):
+            tools, errors = self.gw.list_tools("common")
+            self.assertEqual([t["name"] for t in tools], ["fake-healthy"])
+            self.assertIn("fake-two-echo", str(errors))
+            with self.assertRaisesRegex(UpstreamError, "ambiguous"):
+                self.gw.call_tool("common", "fake-two-echo", {})
+            invoke.assert_not_called()
+            self.gw.call_tool("common", "fake-healthy", {})
+            invoke.assert_called_once()
+        b.tools_cache = []
+        self.assertIn("fake-two-echo", [t["name"] for t in self.gw.list_tools("common")[0]])
+
+    def test_hybrid_timeout_keeps_known_collision_and_respects_allowlist(self):
+        from smsync.gateway import UpstreamError
+
+        self.gw.set_hub(("https://example.invalid", "test"))
+        a, b = self.gw.upstreams.values()
+        a.tools_cache = [{"name": "echo"}, {"name": "ok"}]
+        b.tools_cache = []
+        remote, _ = self.gw._members("common")[-1]
+        remote.tools_cache = [{"name": "fake-echo"}]
+        self.assertIn("ambiguous", str(self.gw.list_tools("common")[1]))
+        remote.tools_cache = None
+        self.gw.discovery_timeout = 0.02
+        release = threading.Event()
+        with (
+            mock.patch.object(remote, "list_tools", side_effect=lambda: release.wait(2) and []),
+            mock.patch.object(a, "call_tool") as invoke,
+        ):
+            try:
+                tools, errors = self.gw.list_tools("common")
+                self.assertIn("timed out", str(errors))
+                self.assertEqual([t["name"] for t in tools], ["fake-ok"])
+                with self.assertRaisesRegex(UpstreamError, "ambiguous"):
+                    self.gw.call_tool("common", "fake-echo", {})
+                invoke.assert_not_called()
+                self.gw.groups["common"]["servers"][0]["tools"] = ["ok"]
+                self.assertNotIn("ambiguous", str(self.gw.list_tools("common")[1]))
+            finally:
+                release.set()
+
     def test_slow_discovery_is_shared_and_other_server_remains_available(self):
         self.gw.discovery_timeout = 0.2
         slow, fast = self.gw.upstreams.values()

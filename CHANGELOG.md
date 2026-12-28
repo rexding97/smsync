@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.9.1 - 2026-12-28
+
+- After upgrading, restart the running service and refresh the bundled Skill with
+  `smsync skill install`. For a shared Hub, update the Skill on one machine and preview
+  sync before distributing it to the others. Back up any customized instructions first.
+- CI and publishing now check the CLI and plugin versions, documentation examples, packaged
+  sources and installed Skill before upload.
+
+- Preview group tool differences on connect and disconnect. Resolve them separately from
+  skills with `--prefer-tools local|hub`. Unresolved tool conflicts return 3 even with `--yes`.
+- Add `hub cancel --dry-run` and `hub cancel --yes` for offline local recovery before a
+  backend switch. Existing 0.9.0 journals require the original command to resume.
+- Show recovery hints in `status`, `status --json` and `doctor`. Pair `--password-stdin`
+  with `--username NAME` when logging in or connecting without a saved key.
+- Keep known ambiguous tool names blocked when an upstream fails or times out.
+- Recheck MCP import sources before removing entries. Preserve concurrent edits and
+  report incomplete cleanup with exit code 2.
+
 ## 0.9.0 - 2026-12-28
 
 ### Upgrade notes

@@ -331,6 +331,274 @@ class SourcesTests(unittest.TestCase):
 
 
 class LocalCliTests(LocalBase):
+    def test_connect_binding_conflict_requires_separate_choice(self):
+        from fakehub import FakeHub
+
+        hub = FakeHub()
+        hub.public_config = lambda: {}
+        group = hub.add_group("common")
+        server = {"url": "https://example.invalid/tools"}
+        hub.create_server("repo", server)
+        group["servers"] = [{"name": "repo", "tools": ["read"], "prompts": ["intro"]}]
+        self.run_cli(["init"])
+        mc = McpConfig()
+        mc.add_server("repo", server)
+        mc.group("common")["servers"] = [{"name": "repo", "tools": ["search"]}]
+        mc.save()
+        args = ["hub", "connect", "https://example.invalid", "--yes", "--prefer", "local"]
+        with mock.patch("smsync.cli.Hub", return_value=hub), mock.patch.dict(os.environ, {"SMSYNC_API_KEY": "test"}):
+            rc, out, _ = self.run_cli(args + ["--dry-run"])
+            self.assertEqual(rc, 3)
+            for part in ("--prefer-tools", "common", "repo", "search", "read"):
+                self.assertIn(part, out)
+            self.assertEqual(self.run_cli(args)[0], 3)
+            self.assertIn("repo", McpConfig().servers)
+            self.assertEqual(group["servers"][0]["tools"], ["read"])
+            self.assertIsNone(json.loads(self.run_cli(["status", "--json"])[1])["migration"])
+            rc, out, err = self.run_cli(args + ["--prefer-tools", "local"])
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(group["servers"], [{"name": "repo", "tools": ["search"], "prompts": ["intro"]}])
+            self.assertNotIn("repo", McpConfig().servers)
+
+    def test_mcp_import_keeps_concurrently_edited_entry(self):
+        from smsync import clients
+
+        self.run_cli(["init"])
+        root = self.root / "kimi"
+        root.mkdir()
+        path = root / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {"demo": {"command": "old"}, "stable": {"command": "ok"}}}))
+        write = clients.write_user
+
+        def changed(*args):
+            result = write(*args)
+            doc = json.loads(path.read_text())
+            doc["mcpServers"]["demo"]["custom"] = "new setting"
+            doc["unrelated"] = "preserve"
+            path.write_text(json.dumps(doc))
+            return result
+
+        with (
+            mock.patch.dict(os.environ, {"KIMI_CODE_HOME": str(root)}),
+            mock.patch.object(clients, "write_user", side_effect=changed),
+        ):
+            rc, out, err = self.run_cli(["import", "mcp", "--clients", "kimi", "--yes"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("changed", err)
+        self.assertNotIn("agents now reach", out)
+        doc = json.loads(path.read_text())
+        self.assertEqual(doc["mcpServers"]["demo"]["custom"], "new setting")
+        self.assertEqual(doc["unrelated"], "preserve")
+        self.assertNotIn("stable", doc["mcpServers"])
+
+    def test_cancel_interrupted_connect_offline(self):
+        from fakehub import FakeHub
+
+        hub = FakeHub()
+        hub.public_config = lambda: {}
+        self.run_cli(["init"])
+        cfg = load_user_config()
+        write_skill(cfg.global_view().dir, "demo", "local")
+        self.run_cli(["sync"])
+        hub.put_skill("demo", {"SKILL.md": b"remote"})
+        with (
+            mock.patch("smsync.cli.Hub", return_value=hub),
+            mock.patch.dict(os.environ, {"SMSYNC_API_KEY": "test"}),
+            mock.patch.object(hub, "set_publication", side_effect=SmsyncError("offline")),
+        ):
+            self.assertNotEqual(
+                self.run_cli(["hub", "connect", "https://example.invalid", "--yes", "--prefer", "hub"])[0], 0
+            )
+        path = cfg.store_dir / "demo/SKILL.md"
+        self.assertEqual(path.read_bytes(), b"remote")
+        with mock.patch("smsync.cli.Hub", side_effect=AssertionError("must work offline")):
+            self.assertIn("hub cancel", self.run_cli(["status"])[1])
+            rc, out, err = self.run_cli(["hub", "cancel", "--dry-run"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("demo", out)
+            self.assertNotEqual(self.run_cli(["hub", "cancel"])[0], 0)
+            self.assertEqual(path.read_bytes(), b"remote")
+            rc, out, err = self.run_cli(["hub", "cancel", "--yes"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("local", path.read_text())
+            self.assertIsNone(json.loads(self.run_cli(["status", "--json"])[1])["migration"])
+            self.assertEqual(self.run_cli(["sync"])[0], 0)
+            self.assertEqual(self.run_cli(["group", "create", "lab"])[0], 0)
+        self.assertEqual(hub.content[hub.by_name("demo")["id"]]["SKILL.md"], b"remote")
+
+    def test_cancel_disconnect_checks_entire_batch_and_retries_offline(self):
+        from fakehub import FakeHub
+
+        hub = FakeHub()
+        hub.public_config = lambda: {}
+        group = hub.add_group("common")
+        hub.put_skill("old", {"SKILL.md": b"before"}, [group["id"]])
+        with mock.patch("smsync.cli.Hub", return_value=hub):
+            self.run_cli(["init", "--hub", "https://example.invalid"])
+            self.assertEqual(self.run_cli(["sync"])[0], 0)
+            cfg = load_user_config()
+            old = cfg.store_dir / "old/SKILL.md"
+            new = cfg.store_dir / "new/SKILL.md"
+            self.assertEqual(old.read_bytes(), b"before")
+            hub.put_skill("old", {"SKILL.md": b"after"}, [group["id"]])
+            hub.put_skill("new", {"SKILL.md": b"added"}, [group["id"]])
+            with mock.patch("smsync.tomledit.set_scalar", side_effect=OSError("interrupted")):
+                self.assertEqual(self.run_cli(["hub", "disconnect", "--yes"])[0], 2)
+        data = self.root / "data"
+        registry = data / "state/local-registry.json"
+        journal = data / "state/migration.json"
+        self.assertTrue(registry.is_file())
+        self.assertTrue(McpConfig().path.is_file())
+        self.assertIn("hub cancel", self.run_cli(["status", "--json"])[1])
+        with mock.patch("smsync.cli.Hub", side_effect=AssertionError("must work offline")):
+            self.assertIn("hub cancel", self.run_cli(["doctor"])[1])
+            args = ["hub", "cancel", "--yes"]
+            old.write_bytes(b"user edits")
+            self.assertIn("changed", self.run_cli(args)[2])
+            self.assertEqual(old.read_bytes(), b"user edits")
+            self.assertEqual(new.read_bytes(), b"added")
+            old.write_bytes(b"after")
+            backup = data / "backups" / json.loads(journal.read_text())["snapshot"] / "local/old/SKILL.md"
+            backup.write_bytes(b"corrupted")
+            self.assertIn("backup", self.run_cli(args)[2])
+            self.assertEqual(new.read_bytes(), b"added")
+            self.assertTrue(journal.is_file())
+            backup.write_bytes(b"before")
+            registry.write_text("{}")
+            self.assertIn("changed", self.run_cli(args)[2])
+            self.assertEqual(old.read_bytes(), b"after")
+            registry.unlink()
+            with mock.patch("smsync.coordination.finish", side_effect=OSError("interrupted")):
+                self.assertEqual(self.run_cli(args)[0], 2)
+            self.assertEqual(json.loads(journal.read_text())["step"], "cancelling")
+            self.assertIn("cancel", self.run_cli(["hub", "disconnect", "--yes"])[2])
+            self.assertEqual(self.run_cli(args)[0], 0)
+            self.assertEqual(old.read_bytes(), b"before")
+            self.assertFalse(new.parent.exists())
+            self.assertFalse(registry.exists())
+            self.assertFalse(McpConfig().path.exists())
+            self.assertFalse(load_user_config().local)
+            self.assertFalse(journal.exists())
+            self.assertIn("no interrupted", self.run_cli(args)[1])
+
+    def test_cancel_connect_restores_credentials_and_mcp_without_printing_secrets(self):
+        from fakehub import FakeHub
+
+        hub = FakeHub()
+        hub.public_config = lambda: {}
+        self.run_cli(["init"])
+        mc = McpConfig()
+        mc.add_server("web", {"url": "https://example.invalid", "headers": {"X-Key": "secret-value"}})
+        mc.bind("common", "web")
+        mc.save()
+        before = mc.path.read_bytes()
+        creds = mc.path.with_name("credentials.json")
+        creds.write_bytes(b'{"local_token":"keep-private"}')
+        creds.chmod(0o600)
+        args = ["hub", "connect", "https://example.invalid", "--username", "user", "--password-stdin", "--yes"]
+        with (
+            mock.patch("smsync.cli.Hub", return_value=hub),
+            mock.patch("sys.stdin", StringIO("password\\n")),
+            mock.patch("smsync.tomledit.set_scalars", side_effect=OSError("interrupted")),
+        ):
+            self.assertEqual(self.run_cli(args)[0], 2)
+        token = json.loads(creds.read_text())["api_key"]
+        self.assertNotIn("web", McpConfig().servers)
+        journal = (self.root / "data/state/migration.json").read_text()
+        rc, out, err = self.run_cli(["hub", "cancel", "--dry-run"])
+        self.assertEqual(rc, 0, err)
+        self.assertIn("created server web", out)
+        self.assertIn("sync key", out)
+        for secret in ("secret-value", token, "keep-private"):
+            self.assertNotIn(secret, out + err + journal)
+        self.assertEqual(self.run_cli(["hub", "cancel", "--yes"])[0], 0)
+        self.assertEqual(creds.read_bytes(), b'{"local_token":"keep-private"}')
+        self.assertEqual(mc.path.read_bytes(), before)
+        self.assertIn("web", hub.servers)
+        self.assertEqual(len(hub.keys), 1)
+
+    def test_retry_then_cancel_restores_first_backup_and_clears_new_skip(self):
+        from fakehub import FakeHub
+
+        hub = FakeHub()
+        hub.public_config = lambda: {}
+        self.run_cli(["init"])
+        cfg = load_user_config()
+        for name in ("alpha", "beta"):
+            write_skill(cfg.global_view().dir, name, "before")
+            hub.put_skill(name, {"SKILL.md": b"other"})
+        self.assertEqual(self.run_cli(["sync"])[0], 0)
+        state = self.root / "data/state/store.json"
+        original = state.read_bytes()
+        args = ["hub", "connect", "https://example.invalid", "--yes"]
+        with (
+            mock.patch("smsync.cli.Hub", return_value=hub),
+            mock.patch.dict(os.environ, {"SMSYNC_API_KEY": "test"}),
+            mock.patch("sys.stdin.isatty", return_value=True),
+            mock.patch("builtins.input", side_effect=["h", "s", "s"]),
+            mock.patch("smsync.tomledit.set_scalars", side_effect=OSError("interrupted")),
+        ):
+            for _ in range(2):
+                rc, _, err = self.run_cli(args)
+                self.assertEqual(rc, 2, err)
+                self.assertIn("smsync status", err)
+                self.assertIn("beta", json.loads(state.read_bytes())["skipped"])
+        self.assertEqual((cfg.store_dir / "alpha/SKILL.md").read_bytes(), b"other")
+        self.assertEqual(self.run_cli(["hub", "cancel", "--yes"])[0], 0)
+        self.assertIn("before", (cfg.store_dir / "alpha/SKILL.md").read_text())
+        self.assertEqual(state.read_bytes(), original)
+
+    def test_bad_journal_blocks_cancel_and_new_writes(self):
+        self.run_cli(["init"])
+        journal = self.root / "data/state/migration.json"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        for value in ("{", "{}", "null"):
+            journal.write_text(value)
+            for args in (["hub", "cancel", "--yes"], ["group", "create", "more"]):
+                rc, _, err = self.run_cli(args)
+                self.assertEqual(rc, 1)
+                self.assertIn("migration record", err)
+            self.assertEqual(journal.read_text(), value)
+
+    def test_cancel_legacy_record_retains_journal(self):
+        from smsync import coordination
+
+        self.run_cli(["init"])
+        coordination.begin("connect", "https://example.invalid")
+        rc, _, err = self.run_cli(["hub", "cancel", "--yes"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("older migration", err)
+        self.assertTrue(coordination.pending())
+
+    def test_disconnect_previews_all_tool_conflicts_before_confirmation(self):
+        from fakehub import FakeHub
+
+        hub = FakeHub()
+        hub.public_config = lambda: {}
+        group = hub.add_group("common")
+        with mock.patch("smsync.cli.Hub", return_value=hub):
+            self.run_cli(["init", "--hub", "https://example.invalid"])
+            mc = McpConfig()
+            local, _ = mc.ensure_group("common")
+            for name in ("web", "repo"):
+                server = {"url": "https://example.invalid/" + name}
+                mc.add_server(name, server)
+                hub.create_server(name, server)
+                group["servers"].append({"name": name, "tools": []})
+                mc.bind("common", name)
+            mc.save()
+            args = ["hub", "disconnect"]
+            for options in ([], ["--yes"], ["--dry-run"]):
+                rc, out, err = self.run_cli(args + options)
+                self.assertEqual(rc, 3)
+                for name in ("common/web", "common/repo", "all", "[]", "--prefer-tools"):
+                    self.assertIn(name, out + err)
+                self.assertFalse(load_user_config().local)
+            rc, out, err = self.run_cli(args + ["--prefer-tools", "hub", "--yes"])
+            self.assertEqual(rc, 0, err)
+            self.assertTrue(load_user_config().local)
+            self.assertEqual([s["tools"] for s in McpConfig().group("common")["servers"]], [[], []])
+
     def test_interrupted_connect_blocks_writes_and_resumes(self):
         from fakehub import FakeHub
 
@@ -361,6 +629,29 @@ class LocalCliTests(LocalBase):
             self.assertEqual(self.run_cli(["hub", "disconnect", "--yes"])[0], 0)
             self.assertTrue(load_user_config().local)
 
+    def test_cancel_restores_partial_skill_and_preserves_excluded_files(self):
+        from fakehub import FakeHub
+
+        hub = FakeHub()
+        hub.public_config = lambda: {}
+        group = hub.add_group("common")
+        hub.put_skill("new", {"SKILL.md": b"new", "extra": b"more"}, [group["id"]])
+        with mock.patch("smsync.cli.Hub", return_value=hub):
+            self.run_cli(["init", "--hub", "https://example.invalid"])
+            path = load_user_config().store_dir / "new"
+
+            def partial(*args):
+                path.mkdir(parents=True)
+                (path / "SKILL.md").write_bytes(b"new")
+                (path / "local.pyc").write_bytes(b"keep")
+                raise OSError("crash")
+
+            with mock.patch("smsync.localfs.SkillDir.write_skill", side_effect=partial):
+                self.assertEqual(self.run_cli(["hub", "disconnect", "--yes"])[0], 2)
+        self.assertEqual(self.run_cli(["hub", "cancel", "--yes"])[0], 0)
+        self.assertFalse((path / "SKILL.md").exists())
+        self.assertEqual((path / "local.pyc").read_bytes(), b"keep")
+
     def test_migration_after_config_replace_resumes_only_on_same_hub(self):
         from fakehub import FakeHub
 
@@ -372,6 +663,10 @@ class LocalCliTests(LocalBase):
             with mock.patch("smsync.coordination.finish", side_effect=OSError("crash")):
                 self.assertEqual(self.run_cli(args)[0], 2)
             self.assertFalse(load_user_config().local)
+            rc, _, error = self.run_cli(["hub", "cancel", "--yes"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("already switched", error)
+            self.assertNotIn("hub cancel", self.run_cli(["status"])[1])
             self.assertNotEqual(self.run_cli(["hub", "connect", "https://different.invalid", "--yes"])[0], 0)
             self.assertEqual(self.run_cli(args)[0], 0)
             self.assertIsNone(json.loads(self.run_cli(["status", "--json"])[1])["migration"])
@@ -431,6 +726,51 @@ class LocalCliTests(LocalBase):
             self.assertEqual(self.run_cli(args)[0], 0)
         self.assertIn("/mcp/work", path.read_text())
         self.assertNotIn("demo", json.loads(path.read_text())["mcpServers"])
+
+    def test_interrupted_login_input_gives_next_step_without_reusing_password_as_username(self):
+        self.run_cli(["init"])
+        with (
+            mock.patch("smsync.cli.Hub") as hub,
+            mock.patch("smsync.cli.resolve_credentials") as creds,
+            mock.patch("sys.stdin", StringIO("private-input\n")) as stdin,
+        ):
+            creds.return_value.api_key = None
+            args = ["hub", "connect", "https://example.invalid", "--password-stdin", "--dry-run"]
+            rc, out, err = self.run_cli(args)
+            self.assertEqual(rc, 1)
+            self.assertIn("--username", err)
+            self.assertNotIn("private-input", out + err)
+            self.assertEqual(stdin.tell(), 0)
+            hub.return_value.list_groups.assert_not_called()
+
+    def test_changed_local_binding_is_detected_before_connect_side_effects(self):
+        from fakehub import FakeHub
+
+        hub = FakeHub()
+        hub.public_config = lambda: {}
+        self.run_cli(["init"])
+        mc = McpConfig()
+        mc.add_server("demo", {"url": "https://example.invalid"})
+        mc.bind("common", "demo")
+        mc.save()
+
+        def change(*args):
+            mc.group("common")["servers"][0]["tools"] = []
+            mc.save()
+            return True
+
+        with (
+            mock.patch("smsync.cli.Hub", return_value=hub),
+            mock.patch.dict(os.environ, {"SMSYNC_API_KEY": "test"}),
+            mock.patch("sys.stdin.isatty", return_value=True),
+            mock.patch("smsync.cli._confirm", side_effect=change),
+        ):
+            rc, _, err = self.run_cli(["hub", "connect", "https://example.invalid"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("changed", err)
+            self.assertFalse(hub.groups)
+            self.assertFalse(hub.servers)
+            self.assertIsNone(json.loads(self.run_cli(["status", "--json"])[1])["migration"])
 
     def test_connect_preview_cannot_create_a_key(self):
         self.run_cli(["init"])
@@ -536,6 +876,58 @@ if __name__ == "__main__":
 
 
 class HubConnectTests(LocalBase):
+    def test_tool_list_equivalence_hub_preference_and_empty_binding(self):
+        self.fake.create_server("web", self.mcp.servers["web"])
+        remote = {"name": "web", "tools": ["read", "search", "read"]}
+        self.hcommon["servers"] = [remote]
+        local = self.mcp.group("common")["servers"][1]
+        local["tools"] = ["search", "read"]
+        self.mcp.save()
+        self.assertFalse(self.plan().unresolved_tools)
+        remote["tools"] = []
+        p = self.plan()
+        self.assertTrue(p.unresolved_tools)
+        p.prefer_tools = "hub"
+        self.apply(p)
+        self.assertEqual(self.hcommon["servers"][0]["tools"], [])
+        self.assertNotIn("web", McpConfig(self.mcp.path).servers)
+
+    def test_binding_change_and_failed_readback_keep_local_server(self):
+        self.fake.create_server("web", self.mcp.servers["web"])
+        plan = self.plan()
+        self.hcommon["servers"] = [{"name": "web", "tools": []}]
+        with self.assertRaisesRegex(SmsyncError, "changed since preview"):
+            self.apply(plan)
+        self.assertFalse(self.fake.skills)
+        p = self.plan()
+        p.prefer_tools = "local"
+        with (
+            mock.patch.object(self.fake, "update_group", return_value={}),
+            self.assertRaisesRegex(SmsyncError, "verification"),
+        ):
+            self.apply(p)
+        self.assertIn("web", McpConfig(self.mcp.path).servers)
+        self.assertEqual(self.hcommon["servers"][0]["tools"], [])
+
+    def test_invalid_or_duplicate_bindings_require_manual_review(self):
+        for entries in (
+            ["web", {"name": "web", "tools": []}],
+            [{"name": "web", "tools": "read"}],
+            [{"name": "web", "tools": [""]}],
+            [None],
+        ):
+            with self.subTest(entries=entries):
+                self.hcommon["servers"] = entries
+                with self.assertRaisesRegex(SmsyncError, "common"):
+                    self.plan()
+                self.assertIn("web", McpConfig(self.mcp.path).servers)
+
+    def test_new_binding_preserves_empty_tool_selection(self):
+        self.mcp.group("common")["servers"][1]["tools"] = []
+        self.mcp.save()
+        self.apply(self.plan())
+        self.assertEqual(self.hcommon["servers"][0]["tools"], [])
+
     def test_connect_checks_publication_before_removing_shared_servers(self):
         with (
             mock.patch.object(self.fake, "set_publication", return_value={}),

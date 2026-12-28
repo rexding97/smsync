@@ -119,6 +119,8 @@ smsync clients write --user                    # 每个 Agent 写一个 `smsync`
 smsync skill install                           # 可选：安装 smsync 自己的 skill
 ```
 
+用 `smsync import mcp --dry-run` 查看来源，加 `--keep` 可保留原条目。导入期间改动过的条目会留在客户端，命令返回 2。先对比客户端最新设置与已导入的副本，再决定如何同步。
+
 ### Skill
 
 ```bash
@@ -147,7 +149,7 @@ server 存在 `~/.config/smsync/mcp.json`（权限 600，格式与 MCPHub 一致
 默认不需要 token（`[mcp]` 下设 `local_token = true` 可开启）。端口用 `port = ...` 修改；端口被占用时直接报错，不会自动换端口。
 不想依赖后台服务的 Agent 可以用 `smsync mcp serve 分组`（stdio）。
 
-用 `smsync mcp tools 分组` 检查工具。两个工具对外同名时，网关会隐藏冲突项并拒绝调用。可重命名其中一个服务或收窄工具列表。
+用 `smsync mcp tools 分组` 检查工具。两个工具对外同名时，网关会隐藏冲突项并拒绝调用。同一网关进程里，某个上游离线或超时后，已知的重名仍会被拦截。可重命名其中一个服务或收窄工具列表。
 `curl http://127.0.0.1:27027/healthz` 显示调用、错误和活跃请求数。修改过端口时使用实际端口。
 
 ### 多台电脑：连接 MCPHub
@@ -167,8 +169,12 @@ server，也有留在本机的 server。Hub 上的 skill 修改也有版本历�
 连接预演可能登录 Hub 读取清单，但不会创建机器密钥。交互时跳过的冲突会持续暂停，重启后仍然有效。先对比两份文件，再用
 `smsync sync --dry-run --resume NAME` 确认方向。首次同步时 Hub 版本可能替换本地版本。
 
+连接和断开前都会逐组列出同一服务的工具差异。未处理的工具冲突会返回 3，即使加了 `--yes` 也会暂停。
+`--prefer-tools hub` 保留 Hub 清单，`--prefer-tools local` 保留本机清单。连接时选择本机清单会更新共享分组，影响其他电脑。`--prefer` 单独处理技能内容。
+
 先用 `smsync hub disconnect --dry-run` 检查分组、服务配置和文件，再用 `smsync hub disconnect --yes` 复制到本地并切换模式。
 加 `--revoke` 会在切换成功后撤销本机的 Hub 密钥。迁移中断时用 `smsync status --json` 查看进度，再用相同地址和选项重跑原命令。
+在后端切换前，也可以用 `smsync hub cancel --dry-run` 离线核验备份，确认后用 `smsync hub cancel --yes` 恢复本地文件。Hub 上已完成的操作会保留。
 详见[迁移和恢复](docs/sync-safety.zh-CN.md#后端迁移中断)。
 
 如果希望 Agent 直接连 Hub、不经过本地网关：在 `[mcp]` 下设 `gateway = false`，再执行

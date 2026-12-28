@@ -110,9 +110,27 @@ def merge_entry(path: Path, client: str, name: str, entry: dict | None, dry: boo
     return _merge_entries(path, client, {name: entry}, dry)
 
 
-def _merge_entries(path: Path, client: str, entries: dict[str, dict | None], dry: bool) -> str:
+def remove_if_unchanged(path: Path, client: str, name: str, original: dict) -> str:
+    """Check the exact entry in the same snapshot we will edit, including client-only fields."""
     m = _mcp(client)
-    raw = path.read_text(encoding="utf-8") if path.exists() else ""
+    if m.user is None or m.user() != path:
+        raise SmsyncError("client config path changed since scan; original kept")
+    return _merge_entries(path, client, {name: None}, False, expected={name: original})
+
+
+def _merge_entries(
+    path: Path, client: str, entries: dict[str, dict | None], dry: bool, *, expected: dict | None = None
+) -> str:
+    m = _mcp(client)
+    original_bytes = path.read_bytes() if path.exists() else None
+    raw = (original_bytes or b"").decode("utf-8")
+    if expected is not None:
+        doc = tomllib.loads(raw) if m.fmt == "toml" else json.loads(raw or "{}")
+        box = _dig(doc, m.container)
+        if not isinstance(box, dict) or any(box.get(k) != v for k, v in expected.items()):
+            raise SmsyncError(
+                "entry changed since scan; original kept. Compare the entries with `smsync import mcp --dry-run`"
+            )
     text = raw
     statuses = []
     for name, entry in entries.items():
@@ -122,7 +140,7 @@ def _merge_entries(path: Path, client: str, entries: dict[str, dict | None], dry
             status, text = _edit_json(path, text, client, name, entry)
         statuses.append(status)
     if not dry and text != raw:
-        _write_with_backup(path, text)
+        _write_with_backup(path, text, original_bytes)
     return statuses[0] if len(set(statuses)) == 1 else ",".join(statuses)
 
 
@@ -161,12 +179,14 @@ def _edit_json(path: Path, raw: str, client: str, name: str, entry: dict | None)
     return status, json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
 
 
-def _write_with_backup(path: Path, text: str) -> None:
-    if path.exists():
-        transfer.backup(transfer.backup_dir("client-config"), {path.parent.name + "__" + path.name: path.read_bytes()})
+def _write_with_backup(path: Path, text: str, original_bytes: bytes | None) -> None:
+    if original_bytes is not None:
+        transfer.backup(transfer.backup_dir("client-config"), {path.parent.name + "__" + path.name: original_bytes})
         mode = path.stat().st_mode & 0o7777
     else:
         mode = 0o644
+    if (path.read_bytes() if path.exists() else None) != original_bytes:
+        raise SmsyncError(f"{path}: changed during update; retry after review")
     atomic_write(path, text.encode(), mode)
 
 
@@ -237,10 +257,11 @@ def merge_toml_entry(
     Only that table (and its sub-tables) is rewritten; comments and formatting elsewhere survive.
     The result is re-parsed and must equal the expected document, otherwise nothing is written.
     """
-    raw = path.read_text(encoding="utf-8") if path.exists() else ""
+    original_bytes = path.read_bytes() if path.exists() else None
+    raw = (original_bytes or b"").decode("utf-8")
     status, text = _edit_toml(path, raw, name, entry, container)
     if not dry and raw != text:
-        _write_with_backup(path, text)
+        _write_with_backup(path, text, original_bytes)
     return status
 
 
@@ -375,10 +396,14 @@ def _claude_user(name: str, entry: dict, dry: bool) -> str:
     return "updated" if old is not None else "added"
 
 
-def _claude_user_entry(name: str) -> dict | None:
-    """The user-scope entry `name` in Claude Code's ~/.claude.json, or None."""
+def claude_config_path() -> Path:
     base = os.environ.get("CLAUDE_CONFIG_DIR")
-    path = Path(base).expanduser() / ".claude.json" if base else Path.home() / ".claude.json"
+    return (Path(base).expanduser() if base else Path.home()) / ".claude.json"
+
+
+def _claude_user_entry(name: str) -> dict | None:
+    """The user-scope entry in Claude Code's active configuration."""
+    path = claude_config_path()
     try:
         servers = json.loads(path.read_text(encoding="utf-8")).get("mcpServers") or {}
     except (OSError, ValueError, AttributeError):
