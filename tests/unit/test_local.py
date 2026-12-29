@@ -28,17 +28,20 @@ from smsync.util import SmsyncError
 
 class LocalBase(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
-        self.env = mock.patch.dict(
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # Agent-specific homes (e.g. CODEX_HOME) override HOME. Import moves
+        # original skills, so the fixture must never inherit those locations.
+        env = mock.patch.dict(
             os.environ,
             {
+                "PATH": os.environ.get("PATH", os.defpath),
                 "SMSYNC_CONFIG_DIR": str(self.root / "cfg"),
                 "SMSYNC_DATA_DIR": str(self.root / "data"),
                 "HOME": str(self.root / "home"),
             },
+            clear=True,
         )
-        self.env.start()
+        self.enterContext(env)
         (self.root / "home").mkdir()
         self.mcp = McpConfig(self.root / "cfg" / "mcp.json")
         self.m = Machine(self.root / "m", None)
@@ -46,10 +49,6 @@ class LocalBase(unittest.TestCase):
         self.m.hub = self.hub
         self.common = self.hub.create_group("common")
         self.work = self.hub.create_group("work")
-
-    def tearDown(self):
-        self.env.stop()
-        self.tmp.cleanup()
 
     def groups_of(self, name):
         sk = next(s for s in self.hub.list_skills() if s["name"] == name)
@@ -239,6 +238,8 @@ class ImportTests(LocalBase):
     def run_import(self, prefer=None):
         items = scan(self.view, self.m.store, self.m.exclude_files, [])
         for it in items.values():
+            for copy in it.copies:
+                self.assertTrue(copy.path.resolve().is_relative_to(self.root.resolve()), "non-test skill source")
             choose(it, prefer, interactive=False)
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             n = apply(items, self.view, self.m.store, self.m.exclude_files, self.hist, Sources())
@@ -876,6 +877,82 @@ if __name__ == "__main__":
 
 
 class HubConnectTests(LocalBase):
+    def test_group_delivery_choice_survives_local_creation_and_connect(self):
+        self.hub.create_group("docs", skills_delivery="tools")
+        self.apply(self.plan())
+        self.assertEqual(self.fake.groups_by_name()["docs"]["skillsDelivery"], "tools")
+        self.assertEqual(self.fake.groups_by_name()["work"]["skillsDelivery"], "off")
+        self.assertEqual(self.fake.groups_by_name()["common"]["skillsDelivery"], "both")
+
+    def test_migration_keeps_group_binding_and_advanced_server_options(self):
+        from smsync.hubconnect import disconnect
+        from smsync.localfs import SkillDir
+
+        self.mcp.servers["web"].update(
+            description="Search",
+            protocolNegotiation="legacy",
+            proxySkills=False,
+            enableKeepAlive=True,
+            keepAliveInterval=60000,
+            passthroughHeaders=["X-Project"],
+            perSessionClient=True,
+            startOnDemand=False,
+            idleTimeoutMs=30000,
+            options={"timeout": 12345},
+        )
+        server = dict(self.mcp.servers["web"])
+        group_fields = dict(
+            description="Research", instructions="Look up sources", pluginName="lookup", skillsDelivery="both"
+        )
+        binding = dict(
+            name="web",
+            alias="search",
+            preserveToolNames=False,
+            tools=["find"],
+            pinnedTools=["find"],
+            prompts=[],
+            resources=["info"],
+        )
+        self.mcp.group("work").update(group_fields, servers=[binding])
+        self.mcp.save()
+        self.apply(self.plan())
+        remote = self.fake.groups_by_name()["work"]
+        self.assertEqual(self.fake.get_server("web")["config"], server)
+        self.assertEqual({k: remote[k] for k in group_fields}, group_fields)
+        self.assertEqual(remote["servers"], [binding])
+        local = LocalHub(self.m.store, self.m.exclude_files, McpConfig(self.root / "new.json"), self.root / "new-reg")
+        disconnect(self.fake, local, ["work"], SkillDir(self.m.store, []))
+        self.assertEqual(local.mcp.servers["web"], server)
+        group = local.mcp.group("work")
+        self.assertEqual({k: group[k] for k in group_fields}, group_fields)
+        self.assertEqual(group["servers"], [binding])
+
+    def test_disconnect_refuses_incomplete_configs_before_confirming(self):
+        from smsync.hubconnect import disconnect
+        from smsync.localfs import SkillDir
+
+        self.hcommon["servers"] = ["api"]
+        server = self.fake.create_server("api", {})
+        before = self.mcp.path.read_bytes()
+        for fields, message in [
+            ({"hiddenValues": {"headers": ["Authorization"]}}, "withheld"),
+            ({"hiddenValues": {"env": ["DEMO"]}}, "withheld"),
+            ({"configRestricted": True}, "withheld"),
+            ({"type": "route", "route": {"primary": "files"}}, "route"),
+        ]:
+            server["config"] = {"url": "https://example.invalid", **fields}
+            for dry in (True, False):
+                with self.subTest(fields=fields, dry=dry), self.assertRaisesRegex(SmsyncError, message):
+                    disconnect(
+                        self.fake,
+                        self.hub,
+                        ["common"],
+                        SkillDir(self.m.store, []),
+                        dry_run=dry,
+                        confirm=lambda _: self.fail("incomplete plan"),
+                    )
+                self.assertEqual(self.mcp.path.read_bytes(), before)
+
     def test_tool_list_equivalence_hub_preference_and_empty_binding(self):
         self.fake.create_server("web", self.mcp.servers["web"])
         remote = {"name": "web", "tools": ["read", "search", "read"]}

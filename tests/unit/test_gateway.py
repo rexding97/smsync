@@ -56,6 +56,21 @@ class GatewayBase(unittest.TestCase):
 
 
 class GatewayCoreTests(GatewayBase):
+    def test_group_aliases_and_preserved_tool_names_apply_to_lists_and_calls(self):
+        mc = McpConfig(self.path)
+        mc.group("common")["servers"] = [
+            {"name": "fake", "alias": "fast", "tools": ["echo"]},
+            {"name": "fake-two", "preserveToolNames": True, "tools": ["add"]},
+        ]
+        mc.save()
+        self.gw.reload(force=True)
+        tools, errors = self.gw.list_tools("common")
+        self.assertEqual(errors, [])
+        self.assertEqual([t["name"] for t in tools], ["fast-echo", "add"])
+        self.assertEqual(self.gw.call_tool("common", "fast-echo", {"text": "x"})["content"][0]["text"], "x!")
+        self.assertEqual(self.gw.call_tool("common", "add", {"a": 4, "b": 3})["content"][0]["text"], "7")
+        self.assertEqual([t["name"] for t in self.gw.list_tools("small")[0]], ["fake-echo"])
+
     def test_http_session_cleanup_waits_for_active_request(self):
         from smsync.gateway import HttpUpstream
 
@@ -286,6 +301,32 @@ class GatewayCoreTests(GatewayBase):
 
 
 class HttpGatewayTests(GatewayBase):
+    def test_hub_route_applies_only_to_the_current_http_tool_call(self):
+        self.gw.set_hub(("https://example.invalid", "test"))
+        sent = []
+
+        def send(req, timeout):
+            msg = json.loads(req.data)
+            method = msg["method"]
+            sent.append((method, req.get_header("X-mcp-route"), req.get_header("X-unrelated")))
+            result = {"tools": [{"name": "find"}]} if method == "tools/list" else {}
+            response = mock.MagicMock()
+            response.__enter__.return_value = response
+            response.headers = {"Content-Type": "application/json"}
+            response.read.return_value = json.dumps({"id": msg.get("id"), "result": result}).encode()
+            return response
+
+        msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "find"}}
+        with mock.patch("urllib.request.urlopen", side_effect=send):
+            for route in ("eu", "asia", None):
+                headers = {"X-MCP-Route": route, "X-Unrelated": "omit"} if route else {}
+                status, body, _ = self.post("/mcp/remote", msg, headers)
+                self.assertEqual((status, body.get("result")), (200, {}))
+            self.assertEqual(self.post("/mcp/remote", msg, {"X-MCP-Route": "a,b"})[0], 400)
+        self.assertEqual([r for m, r, _ in sent if m == "tools/call"], ["eu", "asia", None])
+        self.assertTrue(all(r is None for m, r, _ in sent if m != "tools/call"))
+        self.assertTrue(all(other is None for _, _, other in sent))
+
     def setUp(self):
         super().setUp()
         self.http = HttpGateway(self.gw, 0)

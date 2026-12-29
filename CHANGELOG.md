@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.9.2 - 2026-12-29
+
+- Isolate import tests from agent home directories. Previous tests could move a real skill
+  into a temporary directory when an agent-specific home such as `CODEX_HOME` was set.
+- Stop a Hub disconnect before switching modes if server settings are hidden, restricted
+  or require a Hub-only transport or policy. Recheck server settings before copying.
+- Preserve advanced server options, group instructions, delivery mode, plugin names and
+  new binding metadata on migration. Honor aliases and original tool names in the gateway.
+- Show version prefixes in Hub history. Guard restores with the current content version
+  and optionally pin the version reviewed by the operator with `--expected-version`.
+- Forward the HTTP caller's `X-MCP-Route` only for Hub tool calls on MCPHub v1.4.3.
+  Restart the daemon after upgrading to enable this behavior.
+
 ## 0.9.1 - 2026-12-28
 
 - After upgrading, restart the running service and refresh the bundled Skill with

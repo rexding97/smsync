@@ -26,13 +26,18 @@ from __future__ import annotations
 import threading
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import __version__
 from .gateway_transport import HttpGateway, _err, serve_stdio
 from .mcpconfig import McpConfig, group_server_names, server_kind
 from .upstreams import LATEST, PROTOCOL_VERSIONS, HttpUpstream, StdioUpstream, Upstream, UpstreamError, expand_vars
 from .util import SmsyncError, data_dir, warn
+
+
+class _Exposure(NamedTuple):
+    prefix: str
+    tools: list[str] | None
 
 
 # ====================================================================== gateway core
@@ -115,9 +120,9 @@ class Gateway:
             text += f"; hub: {self.hub[0]} (its groups are served as well)"
         return text
 
-    def _members(self, group: str) -> list[tuple[Upstream, Any]]:
-        """(upstream, tool whitelist or None) for a group; KeyError if the group is unknown."""
-        out: list[tuple[Upstream, Any]] = []
+    def _members(self, group: str) -> list[tuple[Upstream, _Exposure]]:
+        """Tool names and permissions belong to each binding, even for a shared upstream."""
+        out: list[tuple[Upstream, _Exposure]] = []
         with self.lock:
             g = self.groups.get(group)
             if g is not None:
@@ -125,8 +130,11 @@ class Gateway:
                     name = entry if isinstance(entry, str) else (entry or {}).get("name")
                     u = self.upstreams.get(name or "")
                     if u is not None:
-                        tools = None if isinstance(entry, str) else entry.get("tools")
-                        out.append((u, None if tools in (None, "all") else list(tools)))
+                        binding = {} if isinstance(entry, str) else entry
+                        tools = binding.get("tools")
+                        alias = (binding.get("alias") or "").strip() or name
+                        prefix = "" if binding.get("preserveToolNames") is True else f"{alias}-"
+                        out.append((u, _Exposure(prefix, None if tools in (None, "all") else list(tools))))
             if self.hub is not None:
                 hu = self.hub_upstreams.get(group)
                 if hu is None:
@@ -137,7 +145,7 @@ class Gateway:
                         prefix=False,
                     )
                     self.hub_upstreams[group] = hu
-                out.append((hu, None))
+                out.append((hu, _Exposure("", None)))
             elif g is None:
                 raise KeyError(group)
         return out
@@ -150,7 +158,7 @@ class Gateway:
         with self.lock:
             return {**self.counters, "upstreams": len(self.upstreams) + len(self.hub_upstreams)}
 
-    def _discover(self, members: list[tuple[Upstream, Any]]) -> tuple[dict, set[str], list[str]]:
+    def _discover(self, members: list[tuple[Upstream, _Exposure]]) -> tuple[dict, set[str], list[str]]:
         """Share each in-flight list operation. Keep configured order even when replies race."""
         jobs = {}
         available = {}
@@ -177,7 +185,7 @@ class Gateway:
         routes = {}
         conflicts = set()
         unavailable = set()
-        for u, allow in members:
+        for u, (prefix, allow) in members:
             tools = available.get(u)
             if tools is not None:
                 u.last_tool_names = frozenset(t["name"] for t in tools)
@@ -185,8 +193,8 @@ class Gateway:
             entries = tools if tools is not None else ({"name": n} for n in u.last_tool_names)
             for tool in entries:
                 raw = tool["name"]
-                name = f"{u.name}-{raw}" if u.prefix else raw
-                if allow is not None and raw not in allow and name not in allow:
+                name = prefix + raw
+                if allow is not None and raw not in allow and f"{u.name}-{raw}" not in allow:
                     continue
                 if tools is None:
                     unavailable.add(name)
@@ -213,7 +221,7 @@ class Gateway:
         ok = False
         try:
             # Direct calls also check the catalog. Unrelated slow servers cannot delay a call.
-            members = [(u, allow) for u, allow in self._members(group) if not u.prefix or name.startswith(u.name + "-")]
+            members = [(u, binding) for u, binding in self._members(group) if name.startswith(binding.prefix)]
             if not members:
                 raise KeyError(name)
             routes, conflicts, failed = self._discover(members)

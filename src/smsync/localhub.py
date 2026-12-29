@@ -150,7 +150,9 @@ class LocalHub:
         return [dict(g) for g in self.mcp.groups]
 
     def create_group(self, name: str, description: str = "", skills_delivery: str = "off", instructions=None) -> dict:
-        g, _created = self.mcp.ensure_group(name, description)
+        g, created = self.mcp.ensure_group(name, description)
+        if created:
+            g["skillsDelivery"] = skills_delivery
         if instructions is not None:
             g["instructions"] = instructions
         self.mcp.save()

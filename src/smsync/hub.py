@@ -34,7 +34,7 @@ class HubError(SmsyncError):
 
 
 class VersionConflict(HubError):
-    """An upload raced with a newer or deleted Hub revision."""
+    """A write raced with a newer or deleted Hub revision."""
 
 
 class BinaryFile(Exception):
@@ -150,7 +150,10 @@ class Hub:
                 status,
             )
         if status == 409 and isinstance(data, dict) and data.get("code") == "SKILL_VERSION_CONFLICT":
-            raise VersionConflict(f"{method} {path}: Hub content changed during upload; review both versions", status)
+            operation = "restore" if path.endswith("/restore") else "upload"
+            raise VersionConflict(
+                f"{method} {path}: Hub content changed during {operation}; review both versions", status
+            )
         if status >= 400 or (isinstance(data, dict) and data.get("success") is False):
             raise HubError(f"{method} {path} failed (HTTP {status}): {msg or data}", status)
         return data.get("data") if isinstance(data, dict) and "data" in data else data
@@ -233,8 +236,12 @@ class Hub:
     def list_revisions(self, skill_id: str) -> list[dict]:
         return self._list(f"/api/skills/{skill_id}/revisions", "revision", "version")
 
-    def restore_revision(self, skill_id: str, revision: int) -> dict:
-        return self._call("POST", f"/api/skills/{skill_id}/revisions/{int(revision)}/restore", {})
+    def restore_revision(self, skill_id: str, revision: int, *, expected_version: str) -> dict:
+        if not isinstance(expected_version, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_version):
+            raise HubError("restore requires a valid current Hub content version")
+        return self._call(
+            "POST", f"/api/skills/{skill_id}/revisions/{int(revision)}/restore", {"expectedVersion": expected_version}
+        )
 
     # ------------------------------------------------------------ servers
     def list_servers(self) -> list[dict]:

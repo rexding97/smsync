@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import Future
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,8 @@ from .util import log, warn
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LATEST = PROTOCOL_VERSIONS[0]
 CLIENT_INFO = {"name": "smsync-gateway", "version": __version__}
+# HTTP workers share Hub sessions. A route belongs only to one caller's request.
+hub_route: ContextVar[str | None] = ContextVar("hub_route", default=None)
 _VAR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
@@ -349,7 +352,10 @@ class HttpUpstream(Upstream):
 
     def _post(self, msg: dict, timeout: float) -> dict | None:
         url = expand_vars(self.cfg["url"])
-        req = urllib.request.Request(url, data=json.dumps(msg).encode(), headers=self._headers(), method="POST")
+        headers = self._headers()
+        if not self.prefix and msg.get("method") == "tools/call" and (route := hub_route.get()):
+            headers["X-MCP-Route"] = route
+        req = urllib.request.Request(url, data=json.dumps(msg).encode(), headers=headers, method="POST")
         try:
             resp = urllib.request.urlopen(req, timeout=timeout)
         except urllib.error.HTTPError as e:

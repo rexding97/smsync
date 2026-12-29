@@ -34,7 +34,52 @@ from .localhub import LocalHub
 from .mcpconfig import McpConfig, group_bindings, group_tools, server_kind, set_group_tools
 from .util import SmsyncError, data_dir, log, read_json
 
-SERVER_KEYS = ("type", "command", "args", "env", "cwd", "url", "headers", "enabled", "timeout")
+SERVER_KEYS = {
+    "type",
+    "command",
+    "args",
+    "env",
+    "cwd",
+    "url",
+    "headers",
+    "enabled",
+    "timeout",
+    "description",
+    "protocolNegotiation",
+    "proxySkills",
+    "perSessionClient",
+    "enableKeepAlive",
+    "keepAliveInterval",
+    "passthroughHeaders",
+    "startOnDemand",
+    "idleTimeoutMs",
+    "options",
+    "tags",
+    "repositoryUrl",
+    "documentationUrl",
+}
+GROUP_KEYS = ("description", "instructions", "pluginName", "skillsDelivery")
+BINDING_KEYS = ("alias", "preserveToolNames", "pinnedTools", "resources", "prompts")
+
+
+def _server_config(name: str, config: dict) -> dict:
+    # MCPHub can withhold env and header values even in an owner's response.
+    if config.get("configRestricted") or config.get("hiddenValues"):
+        raise SmsyncError(f"server {name}: MCPHub withheld configuration values; cannot verify a complete copy")
+    if config.get("type") == "route" or config.get("route"):
+        raise SmsyncError(f"server {name}: route servers require MCPHub; keep Hub mode and use X-MCP-Route")
+    if config.get("type") in ("openapi", "graphql") or any(
+        config.get(k) for k in ("oauth", "credentialTemplate", "staging", "tools", "prompts", "resources", "proxy")
+    ):
+        raise SmsyncError(f"server {name}: unsupported Hub server policy or transport; cannot migrate safely")
+    return {k: deepcopy(v) for k, v in config.items() if k in SERVER_KEYS}
+
+
+def _binding_fields(group: dict, name: str) -> dict:
+    for server, entry in group_bindings(group):
+        if server == name and isinstance(entry, dict):
+            return {k: deepcopy(entry[k]) for k in BINDING_KEYS if k in entry}
+    return {}
 
 
 @dataclass
@@ -151,6 +196,8 @@ def plan_connect(local: LocalHub, hub: Hub, share: set[str], keep: set[str], sha
             shared = True
         else:
             shared = server_kind(c) == "http"  # stdio servers run commands of this machine
+        if shared:
+            mine = _server_config(n, c)
         groups = {}
         for group in mc.groups:
             tools = group_tools(group, n)
@@ -158,12 +205,11 @@ def plan_connect(local: LocalHub, hub: Hub, share: set[str], keep: set[str], sha
                 name = group["name"]
                 groups[name] = Binding(tools, group_tools(hub_groups.get(name, {}), n) if shared else None)
         st = ServerStep(n, c, groups, shared, secrets=_secrets(c))
-        if n in hub_servers:
+        if shared and n in hub_servers:
             try:
-                remote = {k: v for k, v in (hub.get_server(n).get("config") or {}).items() if k in SERVER_KEYS}
-            except Exception:
-                remote = {}
-            mine = {k: v for k, v in c.items() if k in SERVER_KEYS}
+                remote = _server_config(n, hub.get_server(n).get("config") or {})
+            except SmsyncError as exc:
+                raise SmsyncError(f"{exc}; use --keep-local {n} to skip sharing this server") from exc
             st.on_hub = "same" if remote == mine else "different"
         servers.append(st)
     return ConnectPlan(create, steps, servers)
@@ -176,7 +222,7 @@ def describe_connect(p: ConnectPlan) -> list[str]:
         f"{shared} shared server(s), {len(p.servers) - shared} local server(s)"
     ]
     for g in p.create_groups:
-        out.append(f"  group    {g:28} create on the hub (skillsDelivery=off)")
+        out.append(f"  group    {g:28} create on the hub (copy local group settings)")
     for s in p.skills:
         what = {
             "upload": "upload",
@@ -197,6 +243,10 @@ def describe_connect(p: ConnectPlan) -> list[str]:
             sec = f"; uploads {', '.join(s.secrets)}" if s.secrets else ""
             out.append(f"  server   {s.name:28} create on the hub, bind to {','.join(s.groups) or '-'}{sec}")
         if s.share:
+            if s.secrets:
+                out.append(
+                    "  warning  Hub may hide these values and prevent verification. Use --keep-local to avoid this."
+                )
             for group, binding in s.groups.items():
                 if binding.conflict:
                     out.append(binding.describe(group, s.name, p.prefer_tools))
@@ -255,8 +305,16 @@ def apply_connect(
     state = read_json(state_path, {}) or {}
     skipped = state.setdefault("skipped", {})
     for g in p.create_groups:
-        hub.create_group(g, description="created by smsync hub connect", skills_delivery="off")
+        source = local.mcp.group(g)
+        created = hub.create_group(
+            g,
+            description=source.get("description") or "",
+            instructions=source.get("instructions"),
+            skills_delivery=source.get("skillsDelivery") or "off",
+        )
         coordination.remote_change(f"created group {g}")
+        if source.get("pluginName"):
+            hub.update_group(created["id"], pluginName=source["pluginName"])
         log(f"created group {g} on the hub")
     gid = {g["name"]: g["id"] for g in hub.list_groups()}
     if any(g["name"] not in gid for g in local.list_groups()):
@@ -311,7 +369,7 @@ def apply_connect(
             mc.set_local_only(s.name, True)
             continue
         if not s.on_hub:
-            hub.create_server(s.name, {k: v for k, v in s.cfg.items() if k in SERVER_KEYS})
+            hub.create_server(s.name, _server_config(s.name, s.cfg))
             coordination.remote_change(f"created server {s.name}")
             log(f"server {s.name}: created on the hub")
         for g, binding in s.groups.items():
@@ -322,6 +380,8 @@ def apply_connect(
             if target != binding.remote:
                 grp = deepcopy(grp)
                 set_group_tools(grp, s.name, target)
+                if binding.remote is None:
+                    grp["servers"][-1].update(_binding_fields(local.mcp.group(g), s.name))
                 hub.update_group(grp["id"], servers=grp["servers"])
                 coordination.remote_change(f"updated tools for {g}/{s.name}")
                 log(f"server {s.name}: bound to group {g} on the hub (tools={target})")
@@ -342,14 +402,23 @@ def apply_connect(
         g["name"] not in gid or bindings.get(g["name"], {}).get("id") != gid[g["name"]] for g in local.list_groups()
     ):
         raise SmsyncError("group verification failed; retry connect")
+    for name in p.create_groups:
+        source = local.mcp.group(name)
+        if any(bindings[name].get(k) != source[k] for k in GROUP_KEYS if source.get(k)):
+            raise SmsyncError(f"{name}: Hub group settings differ after creation")
     for s in p.servers:
         if not s.share:
             continue
-        remote_cfg = hub.get_server(s.name).get("config") or {}
-        if any(remote_cfg.get(k) != v for k, v in s.cfg.items() if k in SERVER_KEYS) or any(
-            group_tools(bindings[g], s.name) != binding.target(p.prefer_tools) for g, binding in s.groups.items()
-        ):
+        remote_cfg = _server_config(s.name, hub.get_server(s.name).get("config") or {})
+        if any(remote_cfg.get(k) != v for k, v in s.cfg.items() if k in SERVER_KEYS):
             raise SmsyncError(f"{s.name}: server verification failed; retry connect")
+        for g, binding in s.groups.items():
+            expected_fields = _binding_fields(local.mcp.group(g), s.name) if binding.remote is None else {}
+            actual_fields = _binding_fields(bindings[g], s.name)
+            if group_tools(bindings[g], s.name) != binding.target(p.prefer_tools) or any(
+                actual_fields.get(k) != v for k, v in expected_fields.items()
+            ):
+                raise SmsyncError(f"{g}/{s.name}: binding verification failed; retry connect")
         mc.remove_server(s.name)
     _save_mcp(local, mc)
     local.reload()
@@ -377,15 +446,21 @@ def disconnect(
         raise SmsyncError(f"groups not on the hub: {missing}")
     id_map: dict[str, str] = {}
     servers_added = 0
+    server_snapshot = {}
     conflicts = []
     for name in groups:
         lg, _ = mc.ensure_group(name, (hub_groups.get(name) or {}).get("description") or "")
         hg = hub_groups[name]
         id_map[hg["id"]] = lg["id"]
-        if hg.get("instructions"):
-            lg["instructions"] = hg["instructions"]
+        for key in GROUP_KEYS:
+            if key in hg:
+                lg[key] = hg[key]
+            else:
+                lg.pop(key, None)
         for sname, _ in group_bindings(hg):
-            cfg = {k: v for k, v in (hub.get_server(sname).get("config") or {}).items() if k in SERVER_KEYS}
+            if sname not in server_snapshot:
+                server_snapshot[sname] = _server_config(sname, hub.get_server(sname).get("config") or {})
+            cfg = server_snapshot[sname]
             if server_kind(cfg) == "unknown":
                 raise SmsyncError(f"server {sname}: missing command or url on Hub")
             if sname in mc.servers and mc.servers[sname] != cfg:
@@ -401,6 +476,8 @@ def disconnect(
                     continue
             if local_tools != remote_tools:
                 set_group_tools(lg, sname, remote_tools)
+            if local_tools is None:
+                lg["servers"][-1].update(_binding_fields(hg, sname))
     if conflicts:
         log("\n".join(conflicts))
         if not prefer_tools:
@@ -445,9 +522,12 @@ def disconnect(
         raise SmsyncError("Hub skills or membership changed during disconnect; retry")
     refreshed = _index(hub.list_groups())
     for group in groups:
-        for key in ("id", "instructions", "servers"):
+        for key in ("id", "servers", *GROUP_KEYS):
             if hub_groups[group].get(key) != refreshed.get(group, {}).get(key):
                 raise SmsyncError(f"{group}: Hub group changed during disconnect; retry")
+    for name, config in server_snapshot.items():
+        if _server_config(name, hub.get_server(name).get("config") or {}) != config:
+            raise SmsyncError(f"{name}: Hub server changed during disconnect; retry")
     if dry_run:
         return counts
     check_local_config(local)

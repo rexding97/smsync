@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
+import re
 import socket
 import sys
 from pathlib import Path
@@ -478,10 +479,10 @@ def cmd_env(a) -> int:
 
 def _hub_skill(cfg, name: str) -> tuple[Hub, dict]:
     hub = _hub(cfg)
-    sk = next((s for s in hub.list_skills() if s["name"] == name), None)
-    if sk is None:
-        raise SmsyncError(f"no skill named {name!r} on the hub")
-    return hub, sk
+    matches = [s for s in hub.list_skills() if s["name"] == name]
+    if len(matches) != 1:
+        raise SmsyncError(f"expected one visible Hub skill named {name!r}, found {len(matches)}")
+    return hub, matches[0]
 
 
 def _local_time(iso: str | None) -> str:
@@ -500,20 +501,24 @@ def cmd_history(a) -> int:
     if a.hub:
         if not a.skill or a.patch or a.n < 1:
             raise SmsyncError("use history NAME --hub [-n N] with N > 0; -p is for local Git history")
-        hub = _hub(cfg)
-        matches = [s for s in hub.list_skills() if s["name"] == a.skill]
-        if len(matches) != 1:
-            raise SmsyncError(f"expected one visible Hub skill named {a.skill!r}, found {len(matches)}")
-        revs = hub.list_revisions(matches[0]["id"])
+        hub, sk = _hub_skill(cfg, a.skill)
+        revs = hub.list_revisions(sk["id"])
         if not revs:
             print("no revisions on the hub (needs an MCPHub with Skill revision history)")
         for r in sorted(revs, key=lambda r: -int(r.get("revision") or 0))[: a.n]:
-            who = (r.get("actor") or {}).get("keyName") or (r.get("actor") or {}).get("username") or "?"
-            extra = " (current)" if r.get("current") else ""
-            extra += f" (restored from {r['restoredFrom']})" if r.get("restoredFrom") else ""
-            print(
-                f"r{r.get('revision')}\t{_local_time(r.get('createdAt'))}\t{r.get('fileCount')} files\tby {who}{extra}"
-            )
+            parts = [f"r{r['revision']}", f"version {r['version'][:12]}"]
+            if r.get("createdAt"):
+                parts.append(_local_time(r["createdAt"]))
+            if r.get("fileCount") is not None:
+                parts.append(f"{r['fileCount']} files")
+            actor = r.get("actor") or {}
+            if who := actor.get("keyName") or actor.get("username"):
+                parts.append(f"by {who}")
+            if r.get("current"):
+                parts.append("(current)")
+            if r.get("restoredFrom"):
+                parts.append(f"(restored from {r['restoredFrom']})")
+            print("\t".join(parts))
         return 0
     out = History(cfg.store_dir, cfg.history).log(a.skill, a.patch, a.n)
     print(out.rstrip() if out else "no history yet (it starts with the next sync)")
@@ -525,12 +530,21 @@ def cmd_restore(a) -> int:
     if not valid_name(a.skill):
         raise SmsyncError(f"invalid skill name {a.skill!r}")
     if a.hub:
-        if not str(a.rev).isdigit():
+        if not re.fullmatch(r"[1-9][0-9]{0,15}", a.rev):
             raise SmsyncError("--hub takes a revision number from `smsync history NAME --hub`")
         hub, sk = _hub_skill(cfg, a.skill)
-        hub.restore_revision(sk["id"], int(a.rev))
+        version = sk.get("version")
+        if a.expected_version is not None:
+            prefix = a.expected_version.lower()
+            if not re.fullmatch(r"[0-9a-f]{12,64}", prefix):
+                raise SmsyncError("--expected-version needs 12 to 64 hex characters from the current Hub revision")
+            if not isinstance(version, str) or not version.startswith(prefix):
+                raise SmsyncError(f"Hub version changed; review `smsync history {a.skill} --hub` before restoring")
+        hub.restore_revision(sk["id"], int(a.rev), expected_version=version)
         log(f"restored {a.skill} to hub revision {a.rev}; every machine downloads it on its next sync")
         return 0
+    if a.expected_version is not None:
+        raise SmsyncError("--expected-version requires --hub")
     History(cfg.store_dir, cfg.history).restore(a.skill, a.rev)
     log(f"restored {a.skill} to {a.rev}; the next sync uploads it to the hub and every view")
     return 0
@@ -1031,7 +1045,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_group_list)
     p = gp.add_parser("create")
     p.add_argument("name")
-    p.add_argument("--delivery", default="off", choices=["both", "tools", "native", "off"], help="hub only")
+    p.add_argument(
+        "--delivery",
+        default="off",
+        choices=["both", "tools", "native", "off"],
+        help="skill delivery on the Hub, including after connect",
+    )
     p.set_defaults(fn=cmd_group_create)
     p = gp.add_parser("delete", help="delete a group (its skills stay in their other groups)")
     p.add_argument("name")
@@ -1215,6 +1234,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("skill")
     p.add_argument("rev", help="commit from `smsync history` (or a revision number with --hub)")
     p.add_argument("--hub", action="store_true", help="restore a hub revision (every machine follows)")
+    p.add_argument("--expected-version", help="require the current version shown by history --hub (12-64 hex digits)")
     p.set_defaults(fn=cmd_restore)
 
     p = sub.add_parser("service", help="manage the background service (systemd / launchd)")

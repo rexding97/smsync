@@ -169,8 +169,17 @@ class FakeHub:
         return self.servers[name]
 
     def list_revisions(self, sid):
-        return [{"revision": 1, "current": True, "fileCount": len(self.content.get(sid, {}))}]
+        return [
+            {
+                "revision": 1,
+                "current": True,
+                "version": self.skills[sid]["version"],
+                "fileCount": len(self.content.get(sid, {})),
+            }
+        ]
 
-    def restore_revision(self, sid, revision):
+    def restore_revision(self, sid, revision, *, expected_version):
+        if self.skills[sid]["version"] != expected_version:
+            raise VersionConflict("Hub content changed during restore", 409)
         self.calls.append(f"restore {sid} {revision}")
         return {}

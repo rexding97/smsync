@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any
 
 from . import __version__
+from .upstreams import hub_route
 from .util import SmsyncError, log, warn
 
 if TYPE_CHECKING:
@@ -106,7 +107,16 @@ class _Handler(BaseHTTPRequestHandler):
         except (ValueError, OSError):
             self._send(400, _err(None, -32700, "parse error"))
             return
-        resp = self.gateway.handle(group, msg)
+        routes = self.headers.get_all("X-MCP-Route") or []
+        route = routes[0].strip() if routes else None
+        if len(routes) > 1 or (route is not None and ("," in route or not re.fullmatch(r"[ -~]{1,256}", route))):
+            self._send(400, {"error": "expected one non-empty X-MCP-Route value without commas"})
+            return
+        token = hub_route.set(route)
+        try:
+            resp = self.gateway.handle(group, msg)
+        finally:
+            hub_route.reset(token)
         headers = {}
         is_init = isinstance(msg, dict) and msg.get("method") == "initialize"
         if is_init:

@@ -27,6 +27,25 @@ smsync hub disconnect --dry-run
    the resulting mode and `recovery.paused`, then run `smsync sync --dry-run` and
    `smsync mcp tools GROUP`. Check the agent entries if the endpoint changed.
 
+### MCPHub v1.4.3 migration and routes
+
+New groups carry their description, instructions, plugin name and delivery mode (default
+`off`). New bindings carry aliases, tool naming, pins, prompt and resource selections.
+Existing Hub groups retain their settings. The local gateway exposes tools and honors
+aliases and `preserveToolNames`. Pins, prompts, resources, session options, keep-alive,
+protocol negotiation and on-demand settings are stored for migration back to a Hub.
+
+A restricted configuration, hidden headers or environment variables, a route server or
+unsupported server policies can prevent a complete migration. Keep these servers on the
+Hub. On connect, use `--keep-local NAME` for local servers that need private configuration.
+If a shared server was created but its values cannot be verified, the local server stays
+in place. Inspect the migration journal before retrying or cancelling.
+
+For a Hub route, send one `X-MCP-Route` header on the HTTP tool request. The route is a
+single printable ASCII value of up to 256 characters without commas. It applies to all
+Hub tool calls in that request, including a JSON-RPC batch. Discovery and local servers
+receive no forwarded route. Without a header, MCPHub applies its default route, if any.
+
 ### Reading a tool conflict
 
 `TOOLS CONFLICT common/repo local=['search'] hub=['read']` means this machine and the
@@ -137,11 +156,11 @@ clears that memory. Check the group with all servers online before relying on a 
 
 Set the same version in `src/smsync/__init__.py`, `.claude-plugin/plugin.json` and the
 release heading in `CHANGELOG.md`. Build into an empty directory and check the proposed
-tag before pushing. For example, for version 0.9.1 run
+tag before pushing. For version 0.9.2 run
 
 ```bash
-uv build --out-dir dist/0.9.1
-python tests/check_release.py dist/0.9.1 --tag v0.9.1
+uv build --out-dir dist/0.9.2
+python tests/check_release.py dist/0.9.2 --tag v0.9.2
 ```
 
 The check compares packaged modules, documentation and Skill bytes with the checkout.

@@ -1,10 +1,14 @@
-"""MCPHub v1.4.2 management contract, exercised through the public client and CLI."""
+"""MCPHub v1.4.3 management contract, exercised through the public client and CLI."""
 
 import json
+import os
 import sys
+import tempfile
 import unittest
+from contextlib import redirect_stderr
 from email import policy
 from email.parser import BytesParser
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
@@ -61,7 +65,6 @@ class HubTests(unittest.TestCase):
 
     def test_history_hub_is_read_only_and_respects_limit(self):
         from contextlib import redirect_stdout
-        from io import StringIO
 
         from smsync.cli import main
 
@@ -83,8 +86,42 @@ class HubTests(unittest.TestCase):
         ):
             self.assertEqual(main(["history", "alpha", "--hub", "-n", "1"]), 0)
         self.assertIn("r8", out.getvalue())
+        self.assertIn("version " + "a" * 12, out.getvalue())
         self.assertIn("alice", out.getvalue())
         self.assertNotIn("r7", out.getvalue())
         requests = [call.args[0] for call in self.request.call_args_list]
         self.assertEqual([r.get_method() for r in requests], ["GET", "GET"])
         self.assertEqual(requests[-1].full_url, "https://example.invalid/prefix/api/skills/s1/revisions")
+
+    def test_restore_checks_live_version_and_does_not_retry_a_conflict(self):
+        from smsync.cli import main
+
+        version = "b" * 64
+        skill = {"id": "s1", "name": "alpha", "groupIds": [], "files": [], "version": version}
+        args = ["restore", "alpha", "6", "--hub"]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"SMSYNC_DATA_DIR": tmp}),
+            patch("smsync.cli.load_user_config", return_value=unittest.mock.Mock(local=False)),
+            patch("smsync.cli.Hub", return_value=self.hub),
+            redirect_stderr(StringIO()) as err,
+        ):
+            self.respond([skill])
+            self.assertEqual(main(args), 0)
+            req = self.request.call_args.args[0]
+            self.assertEqual(req.get_method(), "POST")
+            self.assertTrue(req.full_url.endswith("/skills/s1/revisions/6/restore"))
+            self.assertEqual(json.loads(req.data), {"expectedVersion": version})
+            self.request.reset_mock()
+            self.assertEqual(main(args + ["--expected-version", "a" * 12]), 1)
+            self.request.assert_called_once()
+            self.assertEqual(self.request.call_args.args[0].get_method(), "GET")
+            self.request.reset_mock()
+            self.response.read.side_effect = [
+                json.dumps({"data": [skill]}).encode(),
+                b'{"success":false,"code":"SKILL_VERSION_CONFLICT"}',
+            ]
+            type(self.response).status = unittest.mock.PropertyMock(side_effect=[200, 409])
+            self.assertEqual(main(args + ["--expected-version", version[:12]]), 1)
+            self.assertIn("changed during restore", err.getvalue())
+            self.assertEqual(self.request.call_count, 2)

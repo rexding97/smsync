@@ -109,6 +109,8 @@ them; a differing local copy is backed up and the hub version wins.
 
 Preview with `smsync hub disconnect --dry-run`. Confirm the plan before switching with
 `smsync hub disconnect`. Use `--revoke` only when the user also wants the machine's Hub keys removed.
+Stay in Hub mode if settings are withheld or a route server is bound. Keep hidden values private.
+HTTP clients can send `X-MCP-Route` per Hub tool call through the hybrid gateway on MCPHub v1.4.3.
 Treat `TOOLS CONFLICT` as a separate decision from skill contents. Review both sides for
 each group and server before using `--prefer-tools local|hub`. On connect, choosing local
 updates the Hub group for all its users. `--yes` alone leaves these conflicts blocked.
@@ -177,7 +179,8 @@ UI; every machine picks them up through the `smsync` entry (shared groups get `s
 - History: `smsync history [skill] [-p]` (who changed what, from which host);
   `smsync restore <skill> <rev>` rolls a skill back everywhere (the next sync uploads it).
   Hub mode also has the hub's revisions: `smsync history <skill> --hub`,
-  `smsync restore <skill> <rev> --hub`.
+  `smsync restore <skill> <rev> --hub --expected-version <current-version-prefix>`. Use
+  the 12 digits on the current row. If the version changed, stop and review the new history.
 
 ## 6. Troubleshooting
 

@@ -224,6 +224,11 @@ NAME`, `--share-all`). Afterwards the gateway is **hybrid**: each group's hub se
 kept local, behind the same `smsync` entry. Skill edits keep a revision history on the hub too
 (`smsync history NAME --hub`, `smsync restore NAME REV --hub`).
 
+History shows the first 12 digits of each content hash. To restore revision 6 only if the
+current revision still matches the one you reviewed, use
+`smsync restore NAME 6 --hub --expected-version CURRENT_HASH_PREFIX`. Even without the
+option, the command sends the version it read before writing. A conflict stops the restore.
+
 On the next machine: `smsync init --hub URL && smsync login && smsync sync`.
 
 Previewing a connection may authenticate to read the Hub. It creates no machine key.
@@ -236,6 +241,9 @@ conflict returns 3, even with `--yes`. Use `--prefer-tools hub` to keep the Hub 
 for other machines too. The separate `--prefer` flag controls skill contents.
 
 Run `smsync hub disconnect --dry-run` to check group membership, server settings and skill files.
+If MCPHub withholds headers or environment values, stay connected. A local copy would be
+incomplete. Route servers also require Hub mode. With MCPHub v1.4.3, HTTP clients can send
+`X-MCP-Route` on each tool call to select a route member through the hybrid gateway.
 Use `smsync hub disconnect --yes` to copy them back and switch to local mode. Add `--revoke`
 to remove this machine's Hub keys after switching. After an interruption, check
 `smsync status --json` and repeat the original command with the same Hub and options.

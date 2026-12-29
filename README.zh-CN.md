@@ -164,6 +164,10 @@ smsync hub connect https://mcphub.example.com             # 只问一次密码
 （`--share NAME`、`--keep-local NAME`、`--share-all`）。之后网关进入**混合模式**：同一个 `smsync` 条目里既有分组在 Hub 上的
 server，也有留在本机的 server。Hub 上的 skill 修改也有版本历史（`smsync history NAME --hub`、`smsync restore NAME REV --hub`）。
 
+历史记录会显示内容版本的前 12 位。要恢复到第 6 版，可执行
+`smsync restore NAME 6 --hub --expected-version 当前版本前缀`，前缀取自标记为 `current` 的那一行。
+省略该选项时，命令也会把恢复前读取的完整版本发给 Hub。遇到并发修改时会停止，需重新核对历史。
+
 其他电脑：`smsync init --hub URL && smsync login && smsync sync`。
 
 连接预演可能登录 Hub 读取清单，但不会创建机器密钥。交互时跳过的冲突会持续暂停，重启后仍然有效。先对比两份文件，再用
@@ -173,6 +177,8 @@ server，也有留在本机的 server。Hub 上的 skill 修改也有版本历�
 `--prefer-tools hub` 保留 Hub 清单，`--prefer-tools local` 保留本机清单。连接时选择本机清单会更新共享分组，影响其他电脑。`--prefer` 单独处理技能内容。
 
 先用 `smsync hub disconnect --dry-run` 检查分组、服务配置和文件，再用 `smsync hub disconnect --yes` 复制到本地并切换模式。
+如果 Hub 隐藏了请求头、环境变量或其他必要配置，预演和实际迁移都会停止。此时请保持 Hub 模式。
+MCPHub v1.4.3 的 Route 服务也需要保留在 Hub 上。HTTP 客户端可在每次工具调用中通过 `X-MCP-Route` 指定路由成员，混合网关会将它转发给 Hub。
 加 `--revoke` 会在切换成功后撤销本机的 Hub 密钥。迁移中断时用 `smsync status --json` 查看进度，再用相同地址和选项重跑原命令。
 在后端切换前，也可以用 `smsync hub cancel --dry-run` 离线核验备份，确认后用 `smsync hub cancel --yes` 恢复本地文件。Hub 上已完成的操作会保留。
 详见[迁移和恢复](docs/sync-safety.zh-CN.md#后端迁移中断)。
