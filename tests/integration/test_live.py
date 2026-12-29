@@ -107,7 +107,7 @@ class LiveHubTest(unittest.TestCase):
         vs = []
         for kind, groups in views:
             if kind == "personal":
-                vs.append(View("global", r / "skills", [g["name"] for g in groups], claude_links=r / "claude"))
+                vs.append(View("global", r / "skills", [g["name"] for g in groups], links=[r / "claude"]))
             else:
                 pr = r / "proj"
                 vs.append(
